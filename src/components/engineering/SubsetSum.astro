@@ -1,0 +1,63 @@
+---
+import "../widget/widget.css";
+
+const NUMS = [257, 84, 329, 59, 163, 262, 70, 149, 322, 86, 254, 75];
+---
+
+<div class="w not-prose" data-widget="subset-sum">
+  <span class="w-label">pick numbers that add up to exactly 1,000 · only one set works</span>
+  <div class="ss-chips">
+    {NUMS.map((n) => <button class="w-btn ss-chip" data-n={n} aria-pressed="false">{n}</button>)}
+  </div>
+  <div class="w-readout">
+    <div class="w-cell"><span>your total</span><b class="w-fwd" data-out="sum">0</b></div>
+    <div class="w-cell"><span>ways to pick from 12 numbers</span><b class="w-grad">4,096</b></div>
+  </div>
+  <div class="w-btns">
+    <button class="w-btn ghost" data-act="show">Show me the answer</button>
+    <button class="w-btn ghost" data-act="clear">Clear</button>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .ss-chips { display: grid; grid-template-columns: repeat(auto-fill, minmax(4.2rem, 1fr)); gap: 0.5rem; }
+  .w .ss-chip { font-family: var(--font-mono); padding: 0.7rem 0; }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  const TARGET = 1000;
+  const ANSWER = [75, 84, 257, 262, 322];
+
+  mountAll("subset-sum", (root) => {
+    const chips = [...root.querySelectorAll<HTMLButtonElement>("[data-n]")];
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+
+    const render = () => {
+      const picked = chips.filter((c) => c.getAttribute("aria-pressed") === "true").map((c) => +c.dataset.n!);
+      const sum = picked.reduce((a, b) => a + b, 0);
+      out("sum").textContent = sum.toLocaleString();
+      out("msg").innerHTML = sum === TARGET
+        ? `${picked.join(" + ")} = 1,000. <b>Checking it took ${picked.length - 1} additions.</b> Finding it is the hard part.`
+        : picked.length
+          ? sum > TARGET ? `Over by ${(sum - TARGET).toLocaleString()}. Try a different set.` : `${(TARGET - sum).toLocaleString()} to go.`
+          : `Click numbers to add them. Try to hit 1,000 exactly.`;
+    };
+
+    chips.forEach((c) => c.addEventListener("click", () => {
+      c.setAttribute("aria-pressed", String(c.getAttribute("aria-pressed") !== "true"));
+      render();
+    }));
+    $(root, `[data-act="show"]`).addEventListener("click", () => {
+      chips.forEach((c) => c.setAttribute("aria-pressed", String(ANSWER.includes(+c.dataset.n!))));
+      render();
+    });
+    $(root, `[data-act="clear"]`).addEventListener("click", () => {
+      chips.forEach((c) => c.setAttribute("aria-pressed", "false"));
+      render();
+    });
+    render();
+  });
+</script>

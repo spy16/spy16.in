@@ -7,6 +7,7 @@ description: |
 tags: [deep-tech, complexity, algorithms, ai]
 ---
 
+import SubsetSum from "../../../components/engineering/SubsetSum.astro";
 import ColorCheck from "../../../components/engineering/ColorCheck.astro";
 import Growth from "../../../components/engineering/Growth.astro";
 import Classes from "../../../components/engineering/Classes.astro";
@@ -31,13 +32,19 @@ So what exactly are all these agents chasing? And why is there a $1 million priz
 
 ## Problem
 
-The Clay Mathematics Institute, which offers the prize, explains it with an example [^4]. You are housing 400 university students, and only 100 of them get a room in the dorm. The Dean gives you a list of pairs of students who must not be placed together. Pick the 100.
+Let's start with a puzzle. Below are 12 numbers. Pick the ones that add up to exactly 1,000:
 
-If a coworker hands you a list of 100, checking it is easy: go through the Dean's pairs and make sure no pair is in the list. But finding such a list yourself? The number of ways to pick 100 students out of 400 is "greater than the number of atoms in the known universe" [^4]. Trying them all is out of the question.
+<SubsetSum />
 
-That's the whole problem in one example: **checking an answer is easy, but finding one seems hard**. Is it really hard? Or have we just not found the clever trick yet?
+If you tried it, you know how it goes. Pick a few, too much. Swap one, too little. Try again. Now check my answer: 75 + 84 + 257 + 262 + 322. Add them up. Done in a few seconds.
 
-Here is a smaller version you can play with. Colour every node with one of three colours, so that no link joins two nodes of the same colour. Then press "Brute force", and try it again with 24 nodes:
+That's the whole problem: **checking an answer is easy, but finding one seems hard**.
+
+With 12 numbers there are only 4,096 ways to pick, so a computer can just try them all. With 100 numbers there are 2¹⁰⁰, about 10³⁰. There are clever tricks, but for long lists of big numbers, every method we know still blows up the same way. Nobody has found a fast one, and nobody has proved that a fast one can't exist. That's P vs NP: when an answer is easy to check, is there always a shortcut to finding it?
+
+The Clay Mathematics Institute, which offers the prize, gives a bigger example [^4]. You are housing 400 students, and only 100 of them get a room in the dorm. The Dean gives you a list of pairs who must not be placed together. Checking a list of 100 is easy. But the number of ways to pick 100 out of 400 is "greater than the number of atoms in the known universe" [^4].
+
+One more you can play with. Colour every node with one of three colours, so that no link joins two nodes of the same colour. Then press "Brute force", and try it again with 24 nodes:
 
 <ColorCheck />
 
