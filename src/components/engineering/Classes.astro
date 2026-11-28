@@ -1,0 +1,105 @@
+---
+import "../widget/widget.css";
+
+const PROBLEMS = [
+  ["sort", "sorting", 130, 150],
+  ["path", "shortest path", 150, 205],
+  ["factor", "factoring", 245, 110],
+  ["iso", "graph isomorphism", 225, 262],
+  ["sat", "SAT", 362, 125],
+  ["color", "3-colouring", 362, 170],
+  ["subset", "subset sum", 362, 215],
+  ["halt", "halting problem", 510, 120],
+  ["tour", "shortest tour", 510, 220],
+] as const;
+---
+
+<div class="w not-prose" data-widget="classes">
+  <span class="w-label">the map of problems · click a problem</span>
+  <div class="w-fig">
+    <svg class="cl-svg" viewBox="0 0 600 330" role="img" aria-label="P, NP, NP-complete and NP-hard">
+      <rect class="cl-hard" x="300" y="15" width="290" height="300" rx="24" />
+      <ellipse class="cl-np" cx="230" cy="170" rx="210" ry="140" />
+      <ellipse class="cl-p" data-out="p" cx="150" cy="178" rx="95" ry="82" />
+      <text class="svglabel" x="230" y="55" text-anchor="middle" data-out="npL">NP: easy to check</text>
+      <text class="svglabel" data-out="pL" x="150" y="122" text-anchor="middle">P: easy to solve</text>
+      <text class="svglabel" x="362" y="85" text-anchor="middle">NP-complete</text>
+      <text class="svglabel" x="530" y="45" text-anchor="middle">NP-hard</text>
+      {PROBLEMS.map(([k, label, x, y]) => (
+        <g class="cl-prob" data-prob={k} tabindex="0" role="button">
+          <circle cx={x} cy={y} r="6" />
+          <text x={x} y={y + 20} text-anchor="middle">{label}</text>
+        </g>
+      ))}
+    </svg>
+  </div>
+  <div class="w-btns">
+    <button class="w-btn" data-mode="ne" aria-pressed="true">if P ≠ NP</button>
+    <button class="w-btn" data-mode="eq" aria-pressed="false">if P = NP</button>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .cl-hard { fill: var(--grad-soft); stroke: var(--grad); stroke-width: 1.2; }
+  .w .cl-np { fill: var(--fwd-soft); stroke: var(--fwd); stroke-width: 1.2; }
+  .w .cl-p { fill: var(--fwd-soft); stroke: var(--ok); stroke-width: 2; }
+  .w .cl-prob { cursor: pointer; }
+  .w .cl-prob circle { fill: var(--color-fg); }
+  .w .cl-prob text { fill: var(--color-fg); font: 13px var(--font-mono); }
+  .w .cl-svg { min-width: 480px; }
+  .w .cl-svg .svglabel { font-size: 13px; }
+  .w .cl-prob.on circle { fill: var(--grad); r: 8; }
+  .w .cl-prob.on text { fill: var(--grad); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  type Mode = "ne" | "eq";
+  const P_SHAPE: Record<Mode, Record<string, number>> = {
+    ne: { cx: 150, cy: 178, rx: 95, ry: 82 },
+    eq: { cx: 230, cy: 170, rx: 206, ry: 136 },
+  };
+  const INTRO: Record<Mode, string> = {
+    ne: "This is the picture most people believe. Click a problem to see where it sits and why.",
+    eq: "If P = NP, the green circle grows to fill all of NP. Every problem whose answer is easy to check becomes easy to solve.",
+  };
+  const EASY_NOW = " <b>If P = NP</b>, this one has a fast algorithm too.";
+  const SAYS: Record<string, [string, string]> = {
+    sort: ["Sorting n numbers takes about n log n steps. In P.", "Still in P. Nothing changes."],
+    path: ["The shortest route on a road map: Dijkstra's algorithm does it in polynomial time. In P.", "Still in P. Nothing changes."],
+    factor: ["Factoring: given a factor, you can check it with one division, so it's in NP. Nobody knows a fast way to find one, and nobody has shown it's NP-complete either. RSA depends on it being hard.", "Factoring: in NP." + EASY_NOW + " RSA would be broken."],
+    iso: ["Are these two graphs the same graph, drawn differently? In NP. Like factoring, not known to be in P or NP-complete.", "In NP." + EASY_NOW],
+    sat: ["SAT: can this logic formula be made true? Checking an assignment is easy. The first problem proven NP-complete (Cook, 1971).", "SAT." + EASY_NOW + " And so does everything that reduces to it."],
+    color: ["3-colouring: the puzzle above. Checking is easy, finding seems hard. NP-complete.", "3-colouring." + EASY_NOW],
+    subset: ["Subset sum: do some of these numbers add up to exactly T? NP-complete.", "Subset sum." + EASY_NOW],
+    halt: ["The halting problem: will this program ever stop? Every NP problem can be turned into it, so it's NP-hard. But no algorithm can solve it at all, fast or slow.", "Still impossible. P = NP doesn't help with problems no algorithm can solve."],
+    tour: ["Shortest tour: find the shortest route through every city. NP-hard. Even if I hand you a tour, there is no known quick way to check that no shorter one exists.", "Shortest tour: \"is there a tour shorter than L?\" is NP-complete, so it becomes easy, and you can binary-search L to find the shortest tour."],
+  };
+
+  mountAll("classes", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    let mode: Mode = "ne", picked = "";
+
+    const render = () => {
+      for (const [a, v] of Object.entries(P_SHAPE[mode])) out("p").setAttribute(a, String(v));
+      out("pL").style.display = mode === "eq" ? "none" : "";
+      out("npL").textContent = mode === "eq" ? "P = NP" : "NP: easy to check";
+      root.querySelectorAll<SVGGElement>("[data-prob]").forEach((g) => g.classList.toggle("on", g.dataset.prob === picked));
+      out("msg").innerHTML = picked ? SAYS[picked][mode === "ne" ? 0 : 1] : INTRO[mode];
+    };
+
+    root.querySelectorAll<SVGGElement>("[data-prob]").forEach((g) => {
+      const pick = () => { picked = g.dataset.prob!; render(); };
+      g.addEventListener("click", pick);
+      g.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(); } });
+    });
+    root.querySelectorAll<HTMLButtonElement>("[data-mode]").forEach((b) => b.addEventListener("click", () => {
+      root.querySelectorAll("[data-mode]").forEach((o) => o.setAttribute("aria-pressed", String(o === b)));
+      mode = b.dataset.mode as Mode;
+      render();
+    }));
+    render();
+  });
+</script>

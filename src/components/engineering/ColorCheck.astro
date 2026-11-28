@@ -1,0 +1,153 @@
+---
+import "../widget/widget.css";
+
+const SIZES = [8, 14, 24];
+---
+
+<div class="w not-prose" data-widget="color-check">
+  <span class="w-label">3-colouring · click a node to change its colour · no two linked nodes may match</span>
+  <div class="w-fig">
+    <svg viewBox="0 0 600 300" role="img" aria-label="A graph to colour with three colours">
+      <g data-out="edges"></g>
+      <g data-out="nodes"></g>
+    </svg>
+  </div>
+  <div class="w-controls">
+    <div class="w-ctl">nodes
+      <div class="w-btns">
+        {SIZES.map((n, i) => <button class="w-btn" data-size={n} aria-pressed={i === 0 ? "true" : "false"}>{n}</button>)}
+      </div>
+    </div>
+    <div class="w-btns">
+      <button class="w-btn" data-act="brute">Brute force</button>
+      <button class="w-btn ghost" data-act="reset">Clear</button>
+    </div>
+  </div>
+  <div class="w-readout">
+    <div class="w-cell"><span>clashes</span><b class="w-grad" data-out="clash">0</b></div>
+    <div class="w-cell"><span>work to check an answer</span><b class="w-fwd" data-out="check"></b></div>
+    <div class="w-cell"><span>brute force tried</span><b data-out="tried">0</b></div>
+    <div class="w-cell"><span>all colourings (3ⁿ)</span><b data-out="total"></b></div>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .cc-edge { stroke: var(--color-dim); stroke-width: 1.5; opacity: 0.55; }
+  .w .cc-edge.bad { stroke: #ff5c5c; stroke-width: 3.5; opacity: 1; }
+  .w .cc-node { stroke: var(--color-fg); stroke-width: 1.5; fill: var(--panel); cursor: pointer; }
+  .w .cc-node.c0 { fill: var(--fwd); }
+  .w .cc-node.c1 { fill: var(--grad); }
+  .w .cc-node.c2 { fill: var(--ok); }
+</style>
+
+<script>
+  import { $, mountAll, animate } from "../widget/widget";
+
+  const TRIES_PER_FRAME = 4000;
+  const FPS = 60;
+  const SVGNS = "http://www.w3.org/2000/svg";
+
+  type Graph = { pts: { x: number; y: number }[]; edges: [number, number][] };
+
+  mountAll("color-check", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    let g: Graph, col: number[], tried = 0, brute = false, found = false, n = 8;
+
+    const draw = () => {
+      let clash = 0;
+      out("edges").querySelectorAll("line").forEach((l, i) => {
+        const [a, b] = g.edges[i];
+        const bad = col[a] >= 0 && col[a] === col[b];
+        if (bad) clash++;
+        l.classList.toggle("bad", bad);
+      });
+      out("nodes").querySelectorAll("circle").forEach((c, i) => c.setAttribute("class", `cc-node${col[i] >= 0 ? ` c${col[i]}` : ""}`));
+      const done = col.every((c) => c >= 0);
+      out("clash").textContent = String(clash);
+      out("tried").textContent = tried.toLocaleString();
+      const secs = 3 ** n / (TRIES_PER_FRAME * FPS);
+      out("msg").innerHTML = brute
+        ? `Trying every colouring, about ${(TRIES_PER_FRAME * FPS).toLocaleString()} a second. Trying all ${n === 24 ? "282 billion" : (3 ** n).toLocaleString()} at this pace would take <b>${secs < 120 ? `${secs.toFixed(0)} seconds` : secs < 7200 ? `${(secs / 60).toFixed(0)} minutes` : `${(secs / 86400).toFixed(0)} days`}</b>.`
+        : done && clash === 0
+          ? found
+            ? `Brute force found one after <b>${tried.toLocaleString()}</b> tries. Checking it took ${g.edges.length} looks.`
+            : `Solved! Checking it took one look at each of the <b>${g.edges.length}</b> links.`
+          : `Colour every node so that no link joins two of the same colour. Checking an answer is quick: look at each link once.`;
+    };
+
+    const build = () => {
+      g = graph(n);
+      col = Array(n).fill(-1);
+      tried = 0;
+      brute = false;
+      found = false;
+      out("edges").replaceChildren(...g.edges.map(([a, b]) => el("line", { class: "cc-edge", x1: g.pts[a].x, y1: g.pts[a].y, x2: g.pts[b].x, y2: g.pts[b].y })));
+      out("nodes").replaceChildren(...g.pts.map((p, i) => {
+        const c = el("circle", { class: "cc-node", cx: p.x, cy: p.y, r: 14 });
+        c.addEventListener("click", () => { stop(); found = false; col[i] = ((col[i] + 2) % 4) - 1; draw(); });
+        return c;
+      }));
+      out("check").textContent = `${g.edges.length} looks`;
+      out("total").textContent = n === 24 ? "≈ 2.8 × 10¹¹" : (3 ** n).toLocaleString();
+      draw();
+    };
+
+    const clashes = () => g.edges.some(([a, b]) => col[a] === col[b]);
+
+    const setPlaying = animate(root, () => {
+      if (!brute) return;
+      for (let k = 0; k < TRIES_PER_FRAME; k++) {
+        tried++;
+        if (!clashes()) { brute = false; found = true; setPlaying(false); break; }
+        for (let i = 0; i < n; i++) { if (++col[i] < 3) break; col[i] = 0; }
+      }
+      draw();
+    });
+    setPlaying(false);
+
+    const stop = () => { brute = false; setPlaying(false); };
+
+    $(root, `[data-act="brute"]`).addEventListener("click", () => {
+      col = Array(n).fill(0);
+      tried = 0;
+      brute = true;
+      setPlaying(true);
+    });
+    $(root, `[data-act="reset"]`).addEventListener("click", () => { stop(); col = Array(n).fill(-1); tried = 0; found = false; draw(); });
+    root.querySelectorAll<HTMLButtonElement>("[data-size]").forEach((b) => b.addEventListener("click", () => {
+      root.querySelectorAll("[data-size]").forEach((o) => o.setAttribute("aria-pressed", String(o === b)));
+      stop();
+      n = +b.dataset.size!;
+      build();
+    }));
+    build();
+  });
+
+  function el(tag: string, attrs: Record<string, string | number>): SVGElement {
+    const e = document.createElementNS(SVGNS, tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, String(v));
+    return e;
+  }
+
+  // A jittered triangulated grid; (column + row) mod 3 colours it properly, so a solution always exists.
+  function graph(n: number): Graph {
+    let seed = n * 7919;
+    const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+    const cols = Math.ceil(Math.sqrt(n * 2)), rows = Math.ceil(n / cols);
+    const dx = 520 / Math.max(cols - 1, 1), dy = 220 / Math.max(rows - 1, 1);
+    const pts = Array.from({ length: n }, (_, i) => ({
+      x: 40 + (i % cols) * dx + (rnd() - 0.5) * dx * 0.5,
+      y: 40 + Math.floor(i / cols) * dy + (rnd() - 0.5) * dy * 0.5,
+    }));
+    const hidden = pts.map((_, i) => (i % cols + Math.floor(i / cols)) % 3);
+    const edges: [number, number][] = [];
+    const at = (c: number, r: number) => (c < cols && r * cols + c < n ? r * cols + c : -1);
+    for (let i = 0; i < n; i++) {
+      const c = i % cols, r = Math.floor(i / cols);
+      for (const j of [at(c + 1, r), at(c, r + 1), at(c + 1, r + 1)])
+        if (j >= 0 && hidden[i] !== hidden[j] && rnd() < 0.9) edges.push([i, j]);
+    }
+    return { pts, edges };
+  }
+</script>

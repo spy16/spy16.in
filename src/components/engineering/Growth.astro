@@ -1,0 +1,101 @@
+---
+import "../widget/widget.css";
+
+const ROWS = [
+  ["n2", "n²"],
+  ["n3", "n³"],
+  ["e2", "2ⁿ"],
+  ["fact", "n!"],
+];
+---
+
+<div class="w not-prose" data-widget="growth">
+  <span class="w-label">steps an algorithm takes for an input of size n · at one billion steps a second</span>
+  <div class="w-fig">
+    <table class="w-left">
+      <thead><tr><th>steps</th><th>how many</th><th>time</th><th class="gr-barh"></th></tr></thead>
+      <tbody>
+        {ROWS.map(([k, l]) => (
+          <tr>
+            <td>{l}</td>
+            <td data-out={`${k}S`}></td>
+            <td data-out={`${k}T`}></td>
+            <td class="gr-barh"><div class="gr-bar" data-out={`${k}B`}></div></td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  </div>
+  <div class="w-controls">
+    <label class="w-ctl">input size n <b data-out="nV"></b><input type="range" data-in="n" min="1" max="100" value="20" /></label>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .gr-barh { width: 35%; }
+  @media (max-width: 560px) { .w .gr-barh { display: none; } }
+  .w .gr-bar { height: 0.6rem; border-radius: 0.3rem; background: var(--fwd); }
+  .w tr:nth-child(n + 3) .gr-bar { background: var(--grad); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  const RATE = 9; // log10 of steps per second
+  const UNIVERSE_S = 13.8e9 * 365.25 * 86400;
+  const BAR_MAX = 160; // log10 of steps at the right edge of a bar
+
+  mountAll("growth", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    const inp = $<HTMLInputElement>(root, `[data-in="n"]`);
+
+    const render = () => {
+      const n = +inp.value;
+      let fact = 0;
+      for (let i = 2; i <= n; i++) fact += Math.log10(i);
+      const logs: Record<string, number> = { n2: 2 * Math.log10(n), n3: 3 * Math.log10(n), e2: n * Math.log10(2), fact };
+      for (const [k, l] of Object.entries(logs)) {
+        out(`${k}S`).innerHTML = count(l);
+        out(`${k}T`).innerHTML = time(l - RATE);
+        out(`${k}B`).style.width = `${Math.max(1, (100 * l) / BAR_MAX)}%`;
+      }
+      out("nV").textContent = String(n);
+      const universe = Math.log10(UNIVERSE_S) + RATE;
+      out("msg").innerHTML = logs.e2 > universe
+        ? `At n = ${n}, the 2ⁿ algorithm runs <b>longer than the universe has existed</b>, while n³ is still done in ${time(logs.n3 - RATE)}.`
+        : logs.fact > universe
+          ? `n! is already past the age of the universe. 2ⁿ gets there at n = 89. n³ is done in ${time(logs.n3 - RATE)}.`
+          : n < 10
+            ? `For small n, everything is fast. Drag n up and watch the bottom two rows.`
+            : `The polynomial rows grow slowly. The exponential ones explode: each +1 to n doubles 2ⁿ, and multiplies n! by n.`;
+    };
+
+    inp.addEventListener("input", render);
+    render();
+  });
+
+  function sci(l: number): string {
+    const e = Math.floor(l);
+    return `${(10 ** (l - e)).toFixed(1)} × 10<sup>${e}</sup>`;
+  }
+
+  function count(l: number): string {
+    return l < 6 ? Math.round(10 ** l).toLocaleString() : sci(l);
+  }
+
+  function time(l: number): string {
+    const s = 10 ** l;
+    if (s < 1e-6) return `${(s * 1e9).toFixed(0)} ns`;
+    if (s < 1e-3) return `${(s * 1e6).toFixed(0)} µs`;
+    if (s < 1) return `${(s * 1e3).toFixed(0)} ms`;
+    if (s < 60) return `${s.toFixed(0)} s`;
+    if (s < 3600) return `${(s / 60).toFixed(0)} min`;
+    if (s < 86400) return `${(s / 3600).toFixed(0)} hours`;
+    const y = s / (365.25 * 86400);
+    if (y < 1) return `${(s / 86400).toFixed(0)} days`;
+    if (s < UNIVERSE_S) return y < 1e6 ? `${Math.round(y).toLocaleString()} years` : `${sci(Math.log10(y))} years`;
+    const r = l - Math.log10(UNIVERSE_S);
+    return `${r < 1 ? (10 ** r).toFixed(1) : r < 6 ? Math.round(10 ** r).toLocaleString() : sci(r)} × the age of the universe`;
+  }
+</script>
