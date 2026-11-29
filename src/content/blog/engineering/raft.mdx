@@ -26,17 +26,21 @@ The standard answer is a **replicated log** [^2]. Every server keeps a log of co
 And it has to do that while things go wrong: servers crash and come back, messages get delayed, lost or reordered. The Raft paper asks for two things [^2]:
 
 1. Never return a wrong result, no matter how slow or broken the network is.
-2. Keep working as long as a majority of servers are up. "A typical cluster of five servers can tolerate the failure of any two servers."
+2. Keep working as long as more than half of the servers are up. "A typical cluster of five servers can tolerate the failure of any two servers."
 
 Raft was designed at Stanford by Diego Ongaro and John Ousterhout to be easier to understand than Paxos, the classic answer to this problem. In their user study, 33 of 43 students answered questions about Raft better than questions about Paxos [^2].
 
 ## Why a majority
 
-Almost everything in Raft rests on one simple fact: **any two majorities share at least one server**. Try it:
+Raft never acts on one server's word. To elect a leader or to save a write, it needs a yes from a **majority**: more than half of the servers. With 5 servers, that's any 3 of them.
+
+Why more than half? Because two groups that are each more than half always have a server in common. Say a write was saved on S1, S2 and S3. Later, S3, S4 and S5 vote in a new leader. Both groups are majorities, and **S3 is in both**. Try to pick two groups of 3 out of 5 with nobody in common: you can't, since 3 + 3 = 6 and there are only 5 servers.
+
+Pick two random majorities and see:
 
 <Quorum />
 
-Why does this matter? If something was decided by one majority, every later majority includes at least one server that saw the decision. That server is the cluster's memory. You'll see this idea show up twice below.
+That shared server is the cluster's memory. Whatever the first group agreed on, the second group has someone who knows about it. You'll see this idea show up twice below.
 
 ## One leader at a time
 

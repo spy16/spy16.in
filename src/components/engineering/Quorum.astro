@@ -3,7 +3,7 @@ import "../widget/widget.css";
 ---
 
 <div class="w not-prose" data-widget="quorum">
-  <span class="w-label">any two majorities share at least one server</span>
+  <span class="w-label">majority = more than half of the servers</span>
   <div class="w-fig">
     <svg viewBox="0 0 600 150" role="img" aria-label="Servers and two majorities">
       <g data-out="dots"></g>
@@ -60,7 +60,7 @@ import "../widget/widget.css";
       out("lose").textContent = String(n - maj);
       out("both").textContent = a.length ? String(both) : "-";
       out("msg").innerHTML = a.length
-        ? `Blue is one majority, amber is another. The <b>green</b> server${both > 1 ? "s are" : " is"} in both. It's always at least one, because ${maj} + ${maj} = ${2 * maj} is more than ${n}.`
+        ? `Blue is one group of ${maj}, amber is another group of ${maj}. The <b>green</b> server${both > 1 ? "s are" : " is"} in both. It's always at least one, because ${maj} + ${maj} = ${2 * maj} is more than ${n}.`
         : n % 2 === 0
           ? `With ${n} servers you need ${maj} and can lose ${n - maj}. That's no better than ${n - 1} servers, which is why clusters have an odd size.`
           : `With ${n} servers, any ${maj} of them is a majority, and the cluster keeps working with ${n - maj} down. Press the button.`;
