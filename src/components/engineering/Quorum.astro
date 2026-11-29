@@ -5,13 +5,15 @@ import "../widget/widget.css";
 <div class="w not-prose" data-widget="quorum">
   <span class="w-label">majority = more than half of the servers</span>
   <div class="w-fig">
-    <svg viewBox="0 0 600 150" role="img" aria-label="Servers and two majorities">
+    <svg viewBox="0 0 480 250" role="img" aria-label="Two majorities drawn as overlapping circles">
+      <circle class="qr-set a" cx="175" cy="135" r="100" />
+      <circle class="qr-set b" cx="285" cy="135" r="100" />
       <g data-out="dots"></g>
     </svg>
   </div>
   <div class="w-controls">
     <label class="w-ctl">servers <b data-out="nV"></b><input type="range" data-in="n" min="1" max="9" value="5" /></label>
-    <div class="w-btns"><button class="w-btn" data-act="pick">Pick two majorities</button></div>
+    <div class="w-btns"><button class="w-btn" data-act="pick">Pick two other majorities</button></div>
   </div>
   <div class="w-readout">
     <div class="w-cell"><span>majority</span><b class="w-fwd" data-out="maj"></b></div>
@@ -22,17 +24,35 @@ import "../widget/widget.css";
 </div>
 
 <style is:global>
+  .w .qr-set { stroke-width: 2; }
+  .w .qr-set.a { fill: var(--fwd-soft); stroke: var(--fwd); }
+  .w .qr-set.b { fill: var(--grad-soft); stroke: var(--grad); }
   .w .qr-dot { fill: var(--panel); stroke: var(--color-dim); stroke-width: 1.5; }
-  .w .qr-dot.a { fill: var(--fwd-soft); stroke: var(--fwd); stroke-width: 2.5; }
-  .w .qr-dot.b { fill: var(--grad-soft); stroke: var(--grad); stroke-width: 2.5; }
-  .w .qr-dot.a.b { fill: var(--ok); stroke: var(--ok); }
-  .w .qr-tag { fill: var(--color-dim); font: 12px var(--font-mono); }
+  .w .qr-dot.a { stroke: var(--fwd); stroke-width: 2.5; }
+  .w .qr-dot.b { stroke: var(--grad); stroke-width: 2.5; }
+  .w .qr-dot.ab { fill: var(--ok); stroke: var(--ok); }
+  .w .qr-name { fill: currentColor; font: 600 15px var(--font-mono); }
+  .w .qr-name.ab { fill: #10261a; }
+  .w .qr-tag { font: 17px var(--font-mono); }
+  .w .qr-tag.a { fill: var(--fwd); }
+  .w .qr-tag.b { fill: var(--grad); }
+  .w .qr-tag.none { fill: var(--color-dim); }
 </style>
 
 <script>
   import { $, mountAll } from "../widget/widget";
 
   const SVGNS = "http://www.w3.org/2000/svg";
+  const REGIONS = { a: 125, ab: 230, b: 335, none: 440 } as const;
+  const CY = 135;
+  const GAP = 38;
+
+  const el = (tag: string, attrs: Record<string, string | number>, text?: string) => {
+    const e = document.createElementNS(SVGNS, tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, String(v));
+    if (text) e.textContent = text;
+    return e;
+  };
 
   mountAll("quorum", (root) => {
     const out = (k: string) => $(root, `[data-out="${k}"]`);
@@ -41,37 +61,50 @@ import "../widget/widget.css";
 
     const pick = (n: number, k: number) => [...Array(n).keys()].sort(() => Math.random() - 0.5).slice(0, k);
 
+    const place = (ids: number[], region: keyof typeof REGIONS) => {
+      const cols = region === "none" || ids.length <= 3 ? 1 : 2;
+      const rows = Math.ceil(ids.length / cols);
+      return ids.flatMap((id, i) => {
+        const col = i % cols, row = Math.floor(i / cols);
+        const x = REGIONS[region] + (col - (cols - 1) / 2) * GAP;
+        const y = CY + (row - (rows - 1) / 2) * GAP;
+        return [
+          el("circle", { cx: x, cy: y, r: 17, class: `qr-dot ${region}` }),
+          el("text", { x, y: y + 5, "text-anchor": "middle", class: `qr-name ${region}` }, `S${id + 1}`),
+        ];
+      });
+    };
+
     const render = () => {
       const n = +inp.value, maj = Math.floor(n / 2) + 1;
-      const step = 540 / Math.max(n, 1);
-      out("dots").replaceChildren(...[...Array(n).keys()].flatMap((i) => {
-        const cx = 30 + step * (i + 0.5);
-        const c = document.createElementNS(SVGNS, "circle");
-        c.setAttribute("cx", String(cx)); c.setAttribute("cy", "65"); c.setAttribute("r", "24");
-        c.setAttribute("class", `qr-dot${a.includes(i) ? " a" : ""}${b.includes(i) ? " b" : ""}`);
-        const t = document.createElementNS(SVGNS, "text");
-        t.setAttribute("x", String(cx)); t.setAttribute("y", "120"); t.setAttribute("text-anchor", "middle"); t.setAttribute("class", "qr-tag");
-        t.textContent = `S${i + 1}`;
-        return [c, t];
-      }));
-      const both = a.filter((i) => b.includes(i)).length;
+      const ab = a.filter((i) => b.includes(i));
+      const aOnly = a.filter((i) => !b.includes(i));
+      const bOnly = b.filter((i) => !a.includes(i));
+      const none = [...Array(n).keys()].filter((i) => !a.includes(i) && !b.includes(i));
+      out("dots").replaceChildren(
+        el("text", { x: 125, y: 22, "text-anchor": "middle", class: "qr-tag a" }, `group A: ${maj}`),
+        el("text", { x: 335, y: 22, "text-anchor": "middle", class: "qr-tag b" }, `group B: ${maj}`),
+        ...(none.length ? [el("text", { x: 440, y: 245, "text-anchor": "middle", class: "qr-tag none" }, "neither")] : []),
+        ...place(aOnly, "a"), ...place(ab, "ab"), ...place(bOnly, "b"), ...place(none, "none"),
+      );
       out("nV").textContent = String(n);
       out("maj").textContent = String(maj);
       out("lose").textContent = String(n - maj);
-      out("both").textContent = a.length ? String(both) : "-";
-      out("msg").innerHTML = a.length
-        ? `Blue is one group of ${maj}, amber is another group of ${maj}. The <b>green</b> server${both > 1 ? "s are" : " is"} in both. It's always at least one, because ${maj} + ${maj} = ${2 * maj} is more than ${n}.`
-        : n % 2 === 0
-          ? `With ${n} servers you need ${maj} and can lose ${n - maj}. That's no better than ${n - 1} servers, which is why clusters have an odd size.`
-          : `With ${n} servers, any ${maj} of them is a majority, and the cluster keeps working with ${n - maj} down. Press the button.`;
+      out("both").textContent = String(ab.length);
+      out("msg").innerHTML =
+        `With ${n} server${n > 1 ? "s" : ""}, a majority is any ${maj}. Blue is one such group, amber is another. ` +
+        `The <b>green</b> server${ab.length > 1 ? "s are" : " is"} in both, and there is always at least one: ${maj} + ${maj} = ${2 * maj}, which is more than ${n}.` +
+        (n % 2 === 0 ? ` Note that ${n} servers can lose only ${n - maj}, same as ${n - 1}. That's why clusters have an odd size.` : "");
     };
 
-    inp.addEventListener("input", () => { a = []; b = []; render(); });
-    $(root, `[data-act="pick"]`).addEventListener("click", () => {
+    const repick = () => {
       const n = +inp.value, maj = Math.floor(n / 2) + 1;
       a = pick(n, maj); b = pick(n, maj);
       render();
-    });
-    render();
+    };
+
+    inp.addEventListener("input", repick);
+    $(root, `[data-act="pick"]`).addEventListener("click", repick);
+    repick();
   });
 </script>

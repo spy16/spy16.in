@@ -36,7 +36,7 @@ Raft never acts on one server's word. To elect a leader or to save a write, it n
 
 Why more than half? Because two groups that are each more than half always have a server in common. Say a write was saved on S1, S2 and S3. Later, S3, S4 and S5 vote in a new leader. Both groups are majorities, and **S3 is in both**. Try to pick two groups of 3 out of 5 with nobody in common: you can't, since 3 + 3 = 6 and there are only 5 servers.
 
-Pick two random majorities and see:
+Here are two random majorities, drawn as circles. The servers where the circles overlap are in both:
 
 <Quorum />
 
