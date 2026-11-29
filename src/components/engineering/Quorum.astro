@@ -1,0 +1,77 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="quorum">
+  <span class="w-label">any two majorities share at least one server</span>
+  <div class="w-fig">
+    <svg viewBox="0 0 600 150" role="img" aria-label="Servers and two majorities">
+      <g data-out="dots"></g>
+    </svg>
+  </div>
+  <div class="w-controls">
+    <label class="w-ctl">servers <b data-out="nV"></b><input type="range" data-in="n" min="1" max="9" value="5" /></label>
+    <div class="w-btns"><button class="w-btn" data-act="pick">Pick two majorities</button></div>
+  </div>
+  <div class="w-readout">
+    <div class="w-cell"><span>majority</span><b class="w-fwd" data-out="maj"></b></div>
+    <div class="w-cell"><span>can lose</span><b class="w-grad" data-out="lose"></b></div>
+    <div class="w-cell"><span>servers in both</span><b data-out="both"></b></div>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .qr-dot { fill: var(--panel); stroke: var(--color-dim); stroke-width: 1.5; }
+  .w .qr-dot.a { fill: var(--fwd-soft); stroke: var(--fwd); stroke-width: 2.5; }
+  .w .qr-dot.b { fill: var(--grad-soft); stroke: var(--grad); stroke-width: 2.5; }
+  .w .qr-dot.a.b { fill: var(--ok); stroke: var(--ok); }
+  .w .qr-tag { fill: var(--color-dim); font: 12px var(--font-mono); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  const SVGNS = "http://www.w3.org/2000/svg";
+
+  mountAll("quorum", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    const inp = $<HTMLInputElement>(root, `[data-in="n"]`);
+    let a: number[] = [], b: number[] = [];
+
+    const pick = (n: number, k: number) => [...Array(n).keys()].sort(() => Math.random() - 0.5).slice(0, k);
+
+    const render = () => {
+      const n = +inp.value, maj = Math.floor(n / 2) + 1;
+      const step = 540 / Math.max(n, 1);
+      out("dots").replaceChildren(...[...Array(n).keys()].flatMap((i) => {
+        const cx = 30 + step * (i + 0.5);
+        const c = document.createElementNS(SVGNS, "circle");
+        c.setAttribute("cx", String(cx)); c.setAttribute("cy", "65"); c.setAttribute("r", "24");
+        c.setAttribute("class", `qr-dot${a.includes(i) ? " a" : ""}${b.includes(i) ? " b" : ""}`);
+        const t = document.createElementNS(SVGNS, "text");
+        t.setAttribute("x", String(cx)); t.setAttribute("y", "120"); t.setAttribute("text-anchor", "middle"); t.setAttribute("class", "qr-tag");
+        t.textContent = `S${i + 1}`;
+        return [c, t];
+      }));
+      const both = a.filter((i) => b.includes(i)).length;
+      out("nV").textContent = String(n);
+      out("maj").textContent = String(maj);
+      out("lose").textContent = String(n - maj);
+      out("both").textContent = a.length ? String(both) : "-";
+      out("msg").innerHTML = a.length
+        ? `Blue is one majority, amber is another. The <b>green</b> server${both > 1 ? "s are" : " is"} in both. It's always at least one, because ${maj} + ${maj} = ${2 * maj} is more than ${n}.`
+        : n % 2 === 0
+          ? `With ${n} servers you need ${maj} and can lose ${n - maj}. That's no better than ${n - 1} servers, which is why clusters have an odd size.`
+          : `With ${n} servers, any ${maj} of them is a majority, and the cluster keeps working with ${n - maj} down. Press the button.`;
+    };
+
+    inp.addEventListener("input", () => { a = []; b = []; render(); });
+    $(root, `[data-act="pick"]`).addEventListener("click", () => {
+      const n = +inp.value, maj = Math.floor(n / 2) + 1;
+      a = pick(n, maj); b = pick(n, maj);
+      render();
+    });
+    render();
+  });
+</script>

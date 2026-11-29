@@ -1,0 +1,246 @@
+---
+import "../widget/widget.css";
+
+interface Props {
+  log?: boolean;
+}
+const { log = false } = Astro.props;
+---
+
+<div class="w not-prose" data-widget="raft-sim" data-log={log ? "1" : "0"}>
+  <span class="w-label">five servers · slowed down 10× · click a server to crash or restart it</span>
+  <div class="w-fig">
+    <svg viewBox="0 0 420 295" role="img" aria-label="Five Raft servers exchanging messages">
+      <g data-out="msgs"></g>
+      <g data-out="nodes"></g>
+    </svg>
+  </div>
+  {log && <div class="rs-logs" data-out="logs"></div>}
+  <div class="w-btns">
+    {log && <button class="w-btn" data-act="write">Client write</button>}
+    <button class="w-btn" data-act="kill">Crash the leader</button>
+    <button class="w-btn ghost" data-act="play">Pause</button>
+    <button class="w-btn ghost" data-act="reset">Reset</button>
+  </div>
+  <div class="w-readout">
+    <div class="w-cell"><span>leader</span><b class="w-fwd" data-out="leader">-</b></div>
+    <div class="w-cell"><span>term</span><b data-out="term">0</b></div>
+    {log && <div class="w-cell"><span>committed entries</span><b class="rs-ok" data-out="commit">0</b></div>}
+  </div>
+  <p class="w-log" data-out="event"></p>
+</div>
+
+<style is:global>
+  .w .rs-ring { fill: none; stroke: var(--color-dim); stroke-width: 4; opacity: 0.5; transform-box: fill-box; transform-origin: center; transform: rotate(-90deg); }
+  .w .rs-node { fill: var(--panel); stroke: var(--color-dim); stroke-width: 2; cursor: pointer; }
+  .w .rs-node.candidate { stroke: var(--grad); fill: var(--grad-soft); }
+  .w .rs-node.leader { stroke: var(--fwd); fill: var(--fwd-soft); stroke-width: 3.5; }
+  .w .rs-node.dead { stroke: #ff5c5c; fill: rgb(255 92 92 / 0.1); stroke-dasharray: 4 4; }
+  .w .rs-name { fill: var(--color-fg); font: 600 15px var(--font-mono); pointer-events: none; }
+  .w .rs-sub { fill: var(--color-dim); font: 13px var(--font-mono); pointer-events: none; }
+  .w .rs-m-ae { fill: var(--fwd); }
+  .w .rs-m-rv { fill: var(--grad); }
+  .w .rs-m-rep { fill: var(--color-dim); }
+  .w .rs-ok { color: var(--ok); }
+  .w .rs-logs { display: grid; gap: 0.3rem; font: 0.75rem var(--font-mono); }
+  .w .rs-row { display: flex; gap: 0.2rem; align-items: center; }
+  .w[data-widget="raft-sim"] svg { max-width: 30rem; margin-inline: auto; }
+  .w .rs-row > span { width: 2rem; color: var(--color-dim); flex: none; }
+  .w .rs-row.dead > span { color: #ff5c5c; }
+  .w .rs-cell { width: 1.5rem; height: 1.5rem; flex: none; display: grid; place-items: center; border-radius: 0.25rem; border: 1px dashed var(--color-dim); color: var(--color-dim); }
+  .w .rs-cell.c { border: 1px solid var(--ok); background: rgb(111 211 154 / 0.18); color: var(--color-fg); }
+</style>
+
+<script>
+  import { $, mountAll, animate } from "../widget/widget";
+
+  const N = 5;
+  const MAJORITY = 3;
+  const TIMEOUT = [1.5, 3.0]; // election timeout, seconds (150-300 ms in the paper, slowed 10x)
+  const HEARTBEAT = 0.5;
+  const LATENCY = [0.2, 0.3];
+  const MAX_LOG = 14;
+  const SVGNS = "http://www.w3.org/2000/svg";
+  const POS = [...Array(N).keys()].map((i) => ({ x: 210 + 150 * Math.sin((2 * Math.PI * i) / N), y: 150 - 105 * Math.cos((2 * Math.PI * i) / N) }));
+
+  type Role = "follower" | "candidate" | "leader";
+  type Entry = { term: number };
+  type Node = {
+    alive: boolean; role: Role; term: number; votedFor: number; log: Entry[]; commit: number;
+    timer: number; timeout: number; votes: Set<number>; next: number[]; match: number[]; hb: number;
+  };
+  type Msg =
+    | { kind: "rv"; term: number; lastIndex: number; lastTerm: number }
+    | { kind: "rvr"; term: number; granted: boolean }
+    | { kind: "ae"; term: number; prevIndex: number; prevTerm: number; entries: Entry[]; commit: number }
+    | { kind: "aer"; term: number; ok: boolean; match: number };
+  type Flight = { from: number; to: number; m: Msg; left: number; total: number };
+
+  const rand = ([a, b]: number[]) => a + Math.random() * (b - a);
+  const lastTerm = (n: Node) => (n.log.length ? n.log[n.log.length - 1].term : 0);
+
+  mountAll("raft-sim", (root) => {
+    const withLog = root.dataset.log === "1";
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    let nodes: Node[], flights: Flight[], event = "";
+
+    const fresh = (): Node => ({ alive: true, role: "follower", term: 0, votedFor: -1, log: [], commit: 0, timer: 0, timeout: rand(TIMEOUT), votes: new Set(), next: [], match: [], hb: 0 });
+    const reset = () => { nodes = [...Array(N)].map(fresh); flights = []; event = "All five start as followers. The first one whose timer runs out starts an election."; };
+
+    const send = (from: number, to: number, m: Msg) => { const t = rand(LATENCY); flights.push({ from, to, m, left: t, total: t }); };
+    const resetTimer = (n: Node) => { n.timer = 0; n.timeout = rand(TIMEOUT); };
+    const stepDown = (n: Node, term: number) => { n.term = term; n.role = "follower"; n.votedFor = -1; };
+
+    const appendTo = (li: number, to: number) => {
+      const l = nodes[li], prev = l.next[to] - 1;
+      send(li, to, { kind: "ae", term: l.term, prevIndex: prev, prevTerm: prev ? l.log[prev - 1].term : 0, entries: l.log.slice(prev), commit: l.commit });
+    };
+    const broadcastAppend = (li: number) => { for (let j = 0; j < N; j++) if (j !== li) appendTo(li, j); nodes[li].hb = 0; };
+
+    const startElection = (i: number) => {
+      const n = nodes[i];
+      n.term++; n.role = "candidate"; n.votedFor = i; n.votes = new Set([i]); resetTimer(n);
+      event = `S${i + 1}'s timer ran out with no word from a leader, so it starts an election for term ${n.term} and votes for itself.`;
+      for (let j = 0; j < N; j++) if (j !== i) send(i, j, { kind: "rv", term: n.term, lastIndex: n.log.length, lastTerm: lastTerm(n) });
+    };
+
+    const deliver = (f: Flight) => {
+      const n = nodes[f.to], m = f.m;
+      if (!n.alive) return;
+      if (m.term > n.term) stepDown(n, m.term);
+      switch (m.kind) {
+        case "rv": {
+          const upToDate = m.lastTerm > lastTerm(n) || (m.lastTerm === lastTerm(n) && m.lastIndex >= n.log.length);
+          const granted = m.term === n.term && (n.votedFor === -1 || n.votedFor === f.from) && upToDate;
+          if (granted) { n.votedFor = f.from; resetTimer(n); }
+          else if (m.term === n.term && !upToDate) event = `S${f.to + 1} refuses to vote for S${f.from + 1}: S${f.from + 1}'s log is behind its own.`;
+          send(f.to, f.from, { kind: "rvr", term: n.term, granted });
+          break;
+        }
+        case "rvr": {
+          if (n.role !== "candidate" || m.term !== n.term || !m.granted) break;
+          n.votes.add(f.from);
+          if (n.votes.size >= MAJORITY) {
+            n.role = "leader";
+            n.next = Array(N).fill(n.log.length + 1);
+            n.match = Array(N).fill(0);
+            event = `S${f.to + 1} got ${n.votes.size} of 5 votes and is the leader for term ${n.term}. It starts sending heartbeats.`;
+            broadcastAppend(f.to);
+          }
+          break;
+        }
+        case "ae": {
+          if (m.term < n.term) { send(f.to, f.from, { kind: "aer", term: n.term, ok: false, match: 0 }); break; }
+          n.role = "follower"; resetTimer(n);
+          if (m.prevIndex > n.log.length || (m.prevIndex && n.log[m.prevIndex - 1].term !== m.prevTerm)) {
+            send(f.to, f.from, { kind: "aer", term: n.term, ok: false, match: 0 });
+            break;
+          }
+          m.entries.forEach((e, k) => {
+            const idx = m.prevIndex + k;
+            if (n.log[idx] && n.log[idx].term !== e.term) n.log.length = idx;
+            if (!n.log[idx]) n.log.push({ term: e.term });
+          });
+          const last = m.prevIndex + m.entries.length;
+          n.commit = Math.max(n.commit, Math.min(m.commit, last));
+          send(f.to, f.from, { kind: "aer", term: n.term, ok: true, match: last });
+          break;
+        }
+        case "aer": {
+          if (n.role !== "leader" || m.term !== n.term) break;
+          if (m.ok) { n.match[f.from] = Math.max(n.match[f.from], m.match); n.next[f.from] = n.match[f.from] + 1; }
+          else { n.next[f.from] = Math.max(1, n.next[f.from] - 1); appendTo(f.to, f.from); }
+          for (let k = n.log.length; k > n.commit; k--) {
+            const have = 1 + n.match.filter((x, j) => j !== f.to && x >= k).length;
+            if (n.log[k - 1].term === n.term && have >= MAJORITY) {
+              event = `Entry ${k} is on ${have} of 5 servers, a majority. The leader marks it (and everything before it) committed.`;
+              n.commit = k;
+              break;
+            }
+          }
+          break;
+        }
+      }
+    };
+
+    const tick = (dt: number) => {
+      nodes.forEach((n, i) => {
+        if (!n.alive) return;
+        if (n.role === "leader") { n.hb += dt; if (n.hb >= HEARTBEAT) broadcastAppend(i); return; }
+        n.timer += dt;
+        if (n.timer >= n.timeout) startElection(i);
+      });
+      for (const f of flights) f.left -= dt;
+      const done = flights.filter((f) => f.left <= 0);
+      flights = flights.filter((f) => f.left > 0);
+      done.forEach(deliver);
+    };
+
+    // ---- drawing
+    const ring = (r: number) => 2 * Math.PI * r;
+    const nodeEls = POS.map((p, i) => {
+      const g = document.createElementNS(SVGNS, "g");
+      g.innerHTML = `<circle class="rs-ring" cx="${p.x}" cy="${p.y}" r="31" stroke-dasharray="${ring(31)}"/><circle class="rs-node" cx="${p.x}" cy="${p.y}" r="25"/><text class="rs-name" x="${p.x}" y="${p.y + 5}" text-anchor="middle">S${i + 1}</text><text class="rs-sub" x="${p.x}" y="${p.y + 47}" text-anchor="middle"></text>`;
+      g.querySelector(".rs-node")!.addEventListener("click", () => {
+        const n = nodes[i];
+        if (n.alive) { n.alive = false; n.role = "follower"; event = `S${i + 1} crashed. Its term, vote and log are on disk; everything else is gone.`; }
+        else { n.alive = true; n.commit = 0; resetTimer(n); event = `S${i + 1} restarted as a follower.`; }
+        draw();
+      });
+      out("nodes").append(g);
+      return g;
+    });
+
+    const draw = () => {
+      nodes.forEach((n, i) => {
+        const g = nodeEls[i];
+        const rg = g.querySelector<SVGCircleElement>(".rs-ring")!;
+        const left = n.alive && n.role !== "leader" ? 1 - Math.min(n.timer / n.timeout, 1) : 0;
+        rg.setAttribute("stroke-dashoffset", String(ring(31) * (1 - left)));
+        g.querySelector(".rs-node")!.setAttribute("class", `rs-node ${n.alive ? n.role : "dead"}`);
+        g.querySelector(".rs-sub")!.textContent = n.alive ? `${n.role} · t${n.term}` : "crashed";
+      });
+      out("msgs").replaceChildren(...flights.map((f) => {
+        const a = POS[f.from], b = POS[f.to], k = 1 - f.left / f.total;
+        const c = document.createElementNS(SVGNS, "circle");
+        c.setAttribute("cx", String(a.x + (b.x - a.x) * k));
+        c.setAttribute("cy", String(a.y + (b.y - a.y) * k));
+        c.setAttribute("r", f.m.kind === "ae" || f.m.kind === "rv" ? "5" : "3");
+        c.setAttribute("class", f.m.kind === "ae" ? "rs-m-ae" : f.m.kind === "rv" ? "rs-m-rv" : "rs-m-rep");
+        return c;
+      }));
+      const li = nodes.findIndex((n) => n.alive && n.role === "leader");
+      out("leader").textContent = li >= 0 ? `S${li + 1}` : "none";
+      out("term").textContent = String(Math.max(...nodes.map((n) => n.term)));
+      out("event").textContent = event;
+      if (withLog) {
+        out("commit").textContent = String(li >= 0 ? nodes[li].commit : Math.max(...nodes.map((n) => n.commit)));
+        out("logs").innerHTML = nodes.map((n, i) =>
+          `<div class="rs-row${n.alive ? "" : " dead"}"><span>S${i + 1}</span>${n.log.map((e, k) => `<div class="rs-cell${k < n.commit ? " c" : ""}">${e.term}</div>`).join("")}</div>`).join("");
+        $<HTMLButtonElement>(root, `[data-act="write"]`).disabled = li < 0 || nodes[li].log.length >= MAX_LOG;
+      }
+    };
+
+    animate(root, (dt) => { tick(dt); draw(); }, $<HTMLButtonElement>(root, `[data-act="play"]`));
+
+    $(root, `[data-act="kill"]`).addEventListener("click", () => {
+      const li = nodes.findIndex((n) => n.alive && n.role === "leader");
+      if (li < 0) { event = "There is no leader right now."; return draw(); }
+      nodes[li].alive = false; nodes[li].role = "follower";
+      event = `S${li + 1} (the leader) crashed. No more heartbeats: the followers' timers keep running down.`;
+      draw();
+    });
+    $(root, `[data-act="reset"]`).addEventListener("click", () => { reset(); draw(); });
+    if (withLog) $(root, `[data-act="write"]`).addEventListener("click", () => {
+      const li = nodes.findIndex((n) => n.alive && n.role === "leader");
+      if (li < 0) return;
+      const l = nodes[li];
+      l.log.push({ term: l.term });
+      event = `The leader appended entry ${l.log.length} (term ${l.term}) to its own log and sends it to the followers. Dashed means not committed yet.`;
+      broadcastAppend(li);
+      draw();
+    });
+    reset();
+    draw();
+  });
+</script>
