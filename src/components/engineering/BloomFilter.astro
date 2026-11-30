@@ -1,0 +1,127 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="bloom">
+  <span class="w-label">a bloom filter · 32 bits, 3 hash functions</span>
+  <div class="bf-bits" data-out="bits"></div>
+  <div class="w-controls">
+    <label class="w-ctl">word<input class="bf-in" data-in="word" maxlength="16" value="mango" /></label>
+    <div class="w-btns">
+      <button class="w-btn" data-act="add">Add</button>
+      <button class="w-btn ghost" data-act="check">Check</button>
+      <button class="w-btn ghost" data-act="add5">Add 5 words</button>
+      <button class="w-btn ghost" data-act="stranger">Check a word I never added</button>
+    </div>
+  </div>
+  <div class="w-readout">
+    <div class="w-cell"><span>words added</span><b class="w-fwd" data-out="n"></b></div>
+    <div class="w-cell"><span>bits set</span><b data-out="set"></b></div>
+    <div class="w-cell"><span>false positive chance</span><b class="w-grad" data-out="fp"></b></div>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+  <div class="w-log" data-out="words"></div>
+</div>
+
+<style is:global>
+  .w .bf-bits { display: grid; grid-template-columns: repeat(16, 1fr); gap: 3px; }
+  .w .bf-bit { aspect-ratio: 1; border-radius: 3px; border: 1px solid var(--rule); display: grid; place-items: center; font: 0.6rem var(--font-mono); color: var(--color-dim); }
+  .w .bf-bit.on { background: var(--fwd); border-color: var(--fwd); color: var(--color-ink); }
+  .w .bf-bit.probe { outline: 2px solid var(--grad); outline-offset: 1px; }
+  .w .bf-bit.probe.miss { outline-color: #ff5c5c; }
+  .w .bf-in { font: 0.95rem var(--font-mono); padding: 0.4rem 0.5rem; border-radius: 0.4rem; background: var(--panel); color: var(--color-fg); border: 1px solid var(--rule); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  const M = 32;
+  const K = 3;
+  const START = ["apple", "kiwi", "plum"];
+  const FILLERS = ["tomato", "onion", "garlic", "carrot", "potato", "ginger", "pepper", "spinach", "celery", "radish", "turnip", "squash", "leek", "okra", "beet"];
+  const STRANGERS = ["grape", "lemon", "peach", "melon", "cherry", "fig", "lime", "guava", "papaya", "olive", "date", "pear", "berry", "quince", "durian", "lychee", "banana", "orange", "apricot", "coconut"];
+
+  mountAll("bloom", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    const inp = $<HTMLInputElement>(root, `[data-in="word"]`);
+    const bits = new Uint8Array(M);
+    const words = new Set<string>();
+    let probe: number[] = [];
+
+    const render = () => {
+      out("bits").innerHTML = [...bits].map((b, i) => `<div class="bf-bit${b ? " on" : ""}${probe.includes(i) ? (b ? " probe" : " probe miss") : ""}">${i}</div>`).join("");
+      const n = words.size;
+      out("n").textContent = String(n);
+      out("set").textContent = `${bits.reduce((s, b) => s + b, 0)} / ${M}`;
+      out("fp").textContent = `${(100 * (1 - Math.exp((-K * n) / M)) ** K).toFixed(1)}%`;
+      out("words").textContent = `added: ${[...words].join(", ")}`;
+    };
+
+    const add = (w: string) => {
+      probe = positions(w);
+      probe.forEach((p) => (bits[p] = 1));
+      words.add(w);
+    };
+
+    const check = (w: string) => {
+      probe = positions(w);
+      const all = probe.every((p) => bits[p]);
+      const pos = probe.join(", ");
+      out("msg").innerHTML = !all
+        ? `<b>${w}</b> hashes to bits ${pos}. At least one is 0, so ${w} was <b>definitely never added</b>. No need to open the file.`
+        : words.has(w)
+          ? `<b>${w}</b> hashes to bits ${pos}. All are 1, so the answer is "maybe", and it really was added.`
+          : `<b>${w}</b> hashes to bits ${pos}. All are 1, so the filter says "maybe", but ${w} was never added. <b>A false positive.</b> Other words set those bits.`;
+      render();
+    };
+
+    $(root, `[data-act="add"]`).addEventListener("click", () => {
+      const w = inp.value.trim().toLowerCase();
+      if (!w) return;
+      add(w);
+      out("msg").innerHTML = `Added <b>${w}</b>: its 3 hashes set bits ${probe.join(", ")} to 1.`;
+      render();
+    });
+    $(root, `[data-act="check"]`).addEventListener("click", () => {
+      const w = inp.value.trim().toLowerCase();
+      if (w) check(w);
+    });
+    $(root, `[data-act="add5"]`).addEventListener("click", () => {
+      const pool = FILLERS.filter((s) => !words.has(s)).slice(0, 5);
+      pool.forEach(add);
+      probe = [];
+      out("msg").innerHTML = pool.length ? `Added ${pool.join(", ")}. More bits are 1 now, so a word that was never added is more likely to land on all-1 bits.` : "No more words to add.";
+      render();
+    });
+    $(root, `[data-act="stranger"]`).addEventListener("click", () => {
+      const pool = STRANGERS.filter((s) => !words.has(s));
+      const w = pool[Math.floor(Math.random() * pool.length)] ?? "zebra";
+      inp.value = w;
+      check(w);
+    });
+
+    START.forEach(add);
+    probe = [];
+    out("msg").innerHTML = `${START.join(", ")} are already in. Add <b>mango</b>, then check a few words. Then press Add 5 words a couple of times and watch the false positive chance climb.`;
+    render();
+  });
+
+  function hash(s: string, seed: number): number {
+    let h = 2166136261 ^ seed;
+    for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+    h ^= h >>> 15;
+    h = Math.imul(h, 0x2c1b3c6d);
+    h ^= h >>> 12;
+    return h >>> 0;
+  }
+
+  function positions(w: string): number[] {
+    const out: number[] = [];
+    for (let i = 0; i < K; i++) {
+      let p = hash(w, i * 0x9e3779b9) % M;
+      while (out.includes(p)) p = (p + 1) % M;
+      out.push(p);
+    }
+    return out;
+  }
+</script>

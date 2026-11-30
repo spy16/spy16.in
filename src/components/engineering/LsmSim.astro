@@ -1,0 +1,252 @@
+---
+import "../widget/widget.css";
+
+interface Props {
+  reads?: boolean;
+}
+const { reads = false } = Astro.props;
+const KEYS = "abcdefghijklmnopqrst".split("");
+---
+
+<div class="w not-prose" data-widget="lsm-sim" data-reads={reads ? "1" : "0"}>
+  <span class="w-label">{reads ? "an lsm tree · reads check newest first" : "an lsm tree · each cell is key + version"}</span>
+  <div class="ls-tree" data-out="tree"></div>
+  <div class="w-btns">
+    <button class="w-btn" data-act="write">Write</button>
+    <button class="w-btn ghost" data-act="write10">Write 10</button>
+    <button class="w-btn ghost" data-act="del">Delete</button>
+    <button class="w-btn ghost" data-act="reset">Reset</button>
+  </div>
+  {
+    reads && (
+      <div class="w-controls">
+        <label class="w-ctl">
+          key
+          <select data-in="key">
+            {KEYS.map((k) => (
+              <option value={k}>{k}</option>
+            ))}
+          </select>
+        </label>
+        <div class="w-btns">
+          <button class="w-btn" data-act="get">Get</button>
+          <button class="w-btn" data-act="bloom" aria-pressed="true">Bloom filters on</button>
+        </div>
+      </div>
+    )
+  }
+  {
+    !reads && (
+      <div class="w-readout">
+        <div class="w-cell"><span>you wrote</span><b class="w-fwd" data-out="user" /></div>
+        <div class="w-cell"><span>written to disk</span><b class="w-grad" data-out="disk" /></div>
+        <div class="w-cell"><span>write amplification</span><b data-out="amp" /></div>
+      </div>
+    )
+  }
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .ls-tree { display: grid; gap: 0.75rem; }
+  .w .ls-level { display: grid; gap: 0.3rem; }
+  .w .ls-head { font: 0.75rem var(--font-mono); color: var(--color-dim); }
+  .w .ls-files { display: flex; flex-wrap: wrap; gap: 0.4rem; min-height: 2rem; }
+  .w .ls-file { display: flex; gap: 0.2rem; padding: 0.25rem; border: 1px solid var(--rule); border-radius: 0.4rem; transition: opacity 0.2s; }
+  .w .ls-file.mem { border-style: dashed; border-color: var(--fwd); min-width: 7rem; min-height: 1.9rem; }
+  .w .ls-file.fresh { animation: ls-fresh 1.4s ease-out; }
+  .w .ls-file.read { border-color: var(--fwd); box-shadow: 0 0 0 1px var(--fwd); }
+  .w .ls-file.skip { opacity: 0.35; border-style: dashed; }
+  .w .ls-file.fp { border-color: var(--grad); box-shadow: 0 0 0 1px var(--grad); }
+  .w .ls-file.hit { border-color: var(--ok); box-shadow: 0 0 0 1px var(--ok); }
+  .w .ls-e { font: 0.75rem/1 var(--font-mono); padding: 0.3rem 0.3rem; border-radius: 0.25rem; background: var(--fwd-soft); white-space: nowrap; }
+  .w .ls-e b { font-weight: 700; margin-right: 0.1rem; }
+  .w .ls-e.del { background: rgb(255 92 92 / 0.15); text-decoration: line-through; }
+  .w .ls-e.want { outline: 2px solid var(--ok); }
+  .w select { font: 0.9rem var(--font-mono); padding: 0.35rem; border-radius: 0.4rem; background: var(--panel); color: var(--color-fg); border: 1px solid var(--rule); }
+  @keyframes ls-fresh { from { background: rgb(111 211 154 / 0.35); } to { background: transparent; } }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  const KEYS = "abdefgijklnopqst".split("");
+  const MEM_CAP = 4;
+  const L0_TRIGGER = 4;
+  const L1_LIMIT = 12;
+  const FILE_KEYS = 4;
+  const BITS_PER_KEY = 10;
+  const HASHES = 7;
+
+  type Entry = { k: string; v: number; del: boolean };
+  type File = { entries: Entry[]; min: string; max: string; bits: Uint8Array; born: number; mark?: string };
+
+  mountAll("lsm-sim", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    const reads = root.dataset.reads === "1";
+    let seq: number, mem: Map<string, Entry>, L: File[][], user: number, disk: number, action: number, rotate: string, bloomOn = true;
+    let memMark = "", want = "";
+
+    const say = (html: string) => { out("msg").innerHTML = html; };
+
+    const reset = () => {
+      seq = 0; mem = new Map(); L = [[], [], []]; user = 0; disk = 0; action = 0; rotate = ""; memMark = ""; want = "";
+    };
+
+    const makeFile = (entries: Entry[]): File => {
+      const bits = new Uint8Array(entries.length * BITS_PER_KEY);
+      for (const e of entries) for (const p of probes(e.k, bits.length)) bits[p] = 1;
+      return { entries, min: entries[0].k, max: entries[entries.length - 1].k, bits, born: action };
+    };
+
+    const merge = (files: File[], dropDeletes: (k: string) => boolean) => {
+      const newest = new Map<string, Entry>();
+      let n = 0;
+      for (const f of files) for (const e of f.entries) {
+        n++;
+        if ((newest.get(e.k)?.v ?? -1) < e.v) newest.set(e.k, e);
+      }
+      const kept = [...newest.values()].filter((e) => !(e.del && dropDeletes(e.k))).sort((a, b) => a.k.localeCompare(b.k));
+      const outFiles: File[] = [];
+      for (let i = 0; i < kept.length; i += FILE_KEYS) outFiles.push(makeFile(kept.slice(i, i + FILE_KEYS)));
+      disk += kept.length;
+      return { outFiles, n, kept: kept.length };
+    };
+
+    const overlaps = (f: File, min: string, max: string) => f.min <= max && f.max >= min;
+    const deeperHas = (lvl: number, k: string) => L.slice(lvl + 1).some((files) => files.some((f) => f.min <= k && f.max >= k));
+
+    const compact = (): string[] => {
+      const notes: string[] = [];
+      if (L[0].length >= L0_TRIGGER) {
+        const min = L[0].reduce((m, f) => (f.min < m ? f.min : m), "~");
+        const max = L[0].reduce((m, f) => (f.max > m ? f.max : m), "");
+        const l1 = L[1].filter((f) => overlaps(f, min, max));
+        const { outFiles, n, kept } = merge([...L[0], ...l1], (k) => !deeperHas(1, k));
+        L[1] = [...L[1].filter((f) => !l1.includes(f)), ...outFiles].sort((a, b) => a.min.localeCompare(b.min));
+        L[0] = [];
+        notes.push(`L0 reached ${L0_TRIGGER} files, so they were merged with ${l1.length} overlapping L1 file${l1.length === 1 ? "" : "s"}: ${n} entries in, ${kept} out. <b>${n - kept} old versions or deletes dropped.</b>`);
+      }
+      const size1 = L[1].reduce((s, f) => s + f.entries.length, 0);
+      if (size1 > L1_LIMIT) {
+        const pick = L[1].find((f) => f.min > rotate) ?? L[1][0];
+        rotate = pick.max;
+        const l2 = L[2].filter((f) => overlaps(f, pick.min, pick.max));
+        const { outFiles, n, kept } = merge([pick, ...l2], () => true);
+        L[1] = L[1].filter((f) => f !== pick);
+        L[2] = [...L[2].filter((f) => !l2.includes(f)), ...outFiles].sort((a, b) => a.min.localeCompare(b.min));
+        notes.push(`L1 went over ${L1_LIMIT} entries, so one L1 file (${pick.min} to ${pick.max}) was merged into ${l2.length} overlapping L2 file${l2.length === 1 ? "" : "s"}: ${n} in, ${kept} out.`);
+      }
+      return notes;
+    };
+
+    const put = (k: string, del: boolean): string[] => {
+      user++;
+      mem.set(k, { k, v: ++seq, del });
+      if (mem.size < MEM_CAP) return [];
+      const entries = [...mem.values()].sort((a, b) => a.k.localeCompare(b.k));
+      L[0].unshift(makeFile(entries));
+      disk += entries.length;
+      mem = new Map();
+      const notes = [`The memtable was full, so it was written to disk as one sorted file in L0.`];
+      for (let more = compact(); more.length; more = compact()) notes.push(...more);
+      return notes;
+    };
+
+    const act = (n: number, del: boolean) => {
+      action++;
+      clearMarks();
+      const notes: string[] = [];
+      let last = "";
+      for (let i = 0; i < n; i++) {
+        const k = KEYS[Math.floor(Math.random() * KEYS.length)];
+        last = del ? `Deleted <b>${k}</b>: that's a write too, of a tombstone.` : `Wrote <b>${k}=${seq + 1}</b> into the memtable.`;
+        notes.push(...put(k, del));
+      }
+      say(notes.length ? notes.join(" ") : n > 1 ? `Wrote ${n} keys into the memtable.` : last);
+      render();
+    };
+
+    const clearMarks = () => { L.flat().forEach((f) => delete f.mark); memMark = ""; want = ""; };
+
+    const get = (k: string) => {
+      action++;
+      clearMarks();
+      want = k;
+      let readN = 0, skipped = 0, fp = 0;
+      const done = (e: Entry | undefined, where: string) => {
+        const found = e ? (e.del ? `Found a <b>tombstone</b> for ${k} in ${where}, so ${k} is deleted.` : `Found <b>${k}=${e.v}</b> in ${where}.`) : `<b>${k}</b> isn't in the database.`;
+        const rest = ` Read ${readN} file${readN === 1 ? "" : "s"} from disk${bloomOn ? `, Bloom filters skipped ${skipped}` : ""}${fp ? `, ${fp} false positive${fp === 1 ? "" : "s"}` : ""}.`;
+        say(found + rest);
+        render();
+      };
+      const m = mem.get(k);
+      if (m) { memMark = "hit"; return done(m, "the memtable (no disk read)"); }
+      for (let lvl = 0; lvl < L.length; lvl++) {
+        for (const f of L[lvl]) {
+          if (k < f.min || k > f.max) continue;
+          if (bloomOn && !probes(k, f.bits.length).every((p) => f.bits[p])) { f.mark = "skip"; skipped++; continue; }
+          readN++;
+          const e = f.entries.find((x) => x.k === k);
+          if (e) { f.mark = "hit"; return done(e, `L${lvl}`); }
+          f.mark = bloomOn ? "fp" : "read";
+          if (bloomOn) fp++;
+        }
+      }
+      done(undefined, "");
+    };
+
+    const cells = (entries: Entry[]) => entries.map((e) => `<span class="ls-e${e.del ? " del" : ""}${e.k === want ? " want" : ""}"><b>${e.k}</b>${e.del ? "" : e.v}</span>`).join("");
+
+    const render = () => {
+      const memEntries = [...mem.values()].sort((a, b) => a.k.localeCompare(b.k));
+      const size = (lvl: number) => L[lvl].reduce((s, f) => s + f.entries.length, 0);
+      const heads = [
+        `L0 · ${L[0].length} file${L[0].length === 1 ? "" : "s"}, newest first · merges at ${L0_TRIGGER}`,
+        `L1 · ${size(1)} entries · limit ${L1_LIMIT}`,
+        `L2 · ${size(2)} entries · last level`,
+      ];
+      out("tree").innerHTML =
+        `<div class="ls-level"><span class="ls-head">memtable (in memory) · ${mem.size}/${MEM_CAP}</span><div class="ls-files"><div class="ls-file mem ${memMark}">${cells(memEntries)}</div></div></div>` +
+        L.map((files, lvl) => `<div class="ls-level"><span class="ls-head">${heads[lvl]}</span><div class="ls-files">${files.map((f) => `<div class="ls-file${f.born === action ? " fresh" : ""}${f.mark ? " " + f.mark : ""}">${cells(f.entries)}</div>`).join("")}</div></div>`).join("");
+      if (reads) return;
+      out("user").textContent = String(user);
+      out("disk").textContent = String(disk);
+      out("amp").textContent = user ? `${(disk / user).toFixed(1)}x` : "-";
+    };
+
+    $(root, `[data-act="write"]`).addEventListener("click", () => act(1, false));
+    $(root, `[data-act="write10"]`).addEventListener("click", () => act(10, false));
+    $(root, `[data-act="del"]`).addEventListener("click", () => act(1, true));
+    $(root, `[data-act="reset"]`).addEventListener("click", () => { reset(); if (reads) seed(); say(reads ? "Pick a key and press Get." : "Press Write a few times."); render(); });
+
+    const seed = () => { for (let i = 0; i < 60; i++) put(KEYS[Math.floor(Math.random() * KEYS.length)], Math.random() < 0.1); action++; };
+
+    if (reads) {
+      const bloomBtn = $<HTMLButtonElement>(root, `[data-act="bloom"]`);
+      $(root, `[data-act="get"]`).addEventListener("click", () => get($<HTMLSelectElement>(root, `[data-in="key"]`).value));
+      bloomBtn.addEventListener("click", () => {
+        bloomOn = !bloomOn;
+        bloomBtn.setAttribute("aria-pressed", String(bloomOn));
+        bloomBtn.textContent = bloomOn ? "Bloom filters on" : "Bloom filters off";
+        get($<HTMLSelectElement>(root, `[data-in="key"]`).value);
+      });
+    }
+
+    reset();
+    if (reads) seed();
+    say(reads ? "This tree already has 60 writes in it. Pick a key and press Get. Keys c, h, m and r were never written." : "Press Write a few times.");
+    render();
+  });
+
+  function fnv(s: string, seed: number): number {
+    let h = 2166136261 ^ seed;
+    for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+    return h >>> 0;
+  }
+
+  function probes(k: string, m: number): number[] {
+    const h1 = fnv(k, 0), h2 = fnv(k, 0x9e3779b9) | 1;
+    return [...Array(HASHES).keys()].map((i) => (h1 + i * h2) % m);
+  }
+</script>
