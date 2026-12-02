@@ -1,0 +1,133 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="dh">
+  <span class="w-label">diffie-hellman with numbers you can check by hand</span>
+  <div class="w-btns">
+    <button class="w-btn" data-mode="tiny" aria-pressed="true">p = 23</button>
+    <button class="w-btn" data-mode="big" aria-pressed="false">p = 2,147,483,647</button>
+  </div>
+  <div class="dh-grid">
+    <div class="dh-card"><span class="dh-who w-fwd">client</span><div data-out="alice"></div></div>
+    <div class="dh-card wire"><span class="dh-who">on the wire (eve sees this)</span><div data-out="wire"></div></div>
+    <div class="dh-card"><span class="dh-who w-grad">server</span><div data-out="bob"></div></div>
+  </div>
+  <div class="w-btns">
+    <button class="w-btn ghost" data-act="new">New secrets</button>
+    <button class="w-btn" data-act="eve">Eve: try every secret</button>
+  </div>
+  <div class="w-readout">
+    <div class="w-cell"><span>eve's tries</span><b data-out="tries">0</b></div>
+    <div class="w-cell"><span>tries per second</span><b data-out="rate">-</b></div>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .dh-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: 0.5rem; }
+  .w .dh-card { border: 1px solid var(--rule); border-radius: 0.5rem; padding: 0.6rem 0.75rem; display: grid; gap: 0.35rem; font: 0.8rem/1.5 var(--font-mono); }
+  .w .dh-card > div { display: grid; gap: 0.2rem; }
+  .w .dh-card.wire { border-style: dashed; }
+  .w .dh-who { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--color-dim); }
+  .w .dh-card .secret { color: #ff8a8a; }
+  .w .dh-card .shared { color: var(--ok); font-weight: 700; }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  const MODES = {
+    tiny: { p: 23, g: 5 },
+    big: { p: 2147483647, g: 7 },
+  } as const;
+  const SECURITY_BITS = 128;
+  const YEAR_S = 365.25 * 24 * 3600;
+
+  mountAll("dh", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    let mode: keyof typeof MODES = "tiny";
+    let a = 6, b = 15, run = 0;
+
+    const fmt = (n: number) => n.toLocaleString("en-US");
+
+    const render = () => {
+      const { p, g } = MODES[mode];
+      const A = powmod(g, a, p), B = powmod(g, b, p);
+      const s1 = powmod(B, a, p), s2 = powmod(A, b, p);
+      out("alice").innerHTML = `<span class="secret">secret a = ${fmt(a)}</span><span>sends A = ${g}<sup>a</sup> mod p = ${fmt(A)}</span><span>B<sup>a</sup> mod p = <b class="shared">${fmt(s1)}</b></span>`;
+      out("bob").innerHTML = `<span class="secret">secret b = ${fmt(b)}</span><span>sends B = ${g}<sup>b</sup> mod p = ${fmt(B)}</span><span>A<sup>b</sup> mod p = <b class="shared">${fmt(s2)}</b></span>`;
+      out("wire").innerHTML = `<span>g = ${g}, p = ${fmt(p)}</span><span>A = ${fmt(A)}</span><span>B = ${fmt(B)}</span>`;
+      out("tries").textContent = "0";
+      out("rate").textContent = "-";
+      out("msg").innerHTML = `Both sides end up with <b>${fmt(s1)}</b>, and that number never crossed the wire. Eve only has g, p, A and B. To get the secret she has to find an <code>a</code> with ${g}<sup>a</sup> mod ${fmt(p)} = ${fmt(A)}.`;
+    };
+
+    const eve = () => {
+      const id = ++run;
+      const { p, g } = MODES[mode];
+      const A = powmod(g, a, p), B = powmod(g, b, p);
+      let x = 0, cur = 1;
+      const t0 = performance.now();
+      out("msg").innerHTML = "Eve is trying a = 1, 2, 3, …";
+      const step = () => {
+        if (id !== run) return;
+        const end = performance.now() + 14;
+        while (performance.now() < end) {
+          for (let i = 0; i < 200000; i++) {
+            x++;
+            cur = mulmod(cur, g, p);
+            if (cur === A) return found(x);
+          }
+        }
+        show(x);
+        requestAnimationFrame(step);
+      };
+      const show = (n: number) => {
+        const secs = (performance.now() - t0) / 1000;
+        out("tries").textContent = fmt(n);
+        if (secs > 0.05) out("rate").textContent = fmt(Math.round(n / secs));
+        return n / Math.max(secs, 1e-3);
+      };
+      const found = (n: number) => {
+        const rate = show(n);
+        const years = 2 ** SECURITY_BITS / rate / YEAR_S;
+        out("msg").innerHTML =
+          `Found it: a = <b>${fmt(n)}</b> after ${fmt(n)} tries. Now Eve computes B<sup>a</sup> mod p = <b>${fmt(powmod(B, n, p))}</b>, the shared secret. ` +
+          (mode === "tiny"
+            ? `With p = 23 there are only 22 options. Try the bigger p.`
+            : `Real TLS uses x25519, which needs about 2<sup>${SECURITY_BITS}</sup> operations to break. At Eve's speed, that's about <b>10<sup>${Math.round(Math.log10(years))}</sup> years</b>.`);
+      };
+      requestAnimationFrame(step);
+    };
+
+    const rand = () => 2 + Math.floor(Math.random() * (MODES[mode].p - 3));
+
+    root.querySelectorAll<HTMLButtonElement>("[data-mode]").forEach((btn) =>
+      btn.addEventListener("click", () => {
+        run++;
+        mode = btn.dataset.mode as keyof typeof MODES;
+        root.querySelectorAll("[data-mode]").forEach((o) => o.setAttribute("aria-pressed", String(o === btn)));
+        if (mode === "tiny") { a = 6; b = 15; } else { a = rand(); b = rand(); }
+        render();
+      }),
+    );
+    $(root, `[data-act="new"]`).addEventListener("click", () => { run++; a = rand(); b = rand(); render(); });
+    $(root, `[data-act="eve"]`).addEventListener("click", eve);
+    render();
+  });
+
+  function mulmod(x: number, y: number, p: number): number {
+    return (((x * (y >>> 16)) % p) * 65536 + x * (y & 0xffff)) % p;
+  }
+
+  function powmod(base: number, e: number, p: number): number {
+    let r = 1, x = base % p;
+    while (e > 0) {
+      if (e & 1) r = mulmod(r, x, p);
+      x = mulmod(x, x, p);
+      e = Math.floor(e / 2);
+    }
+    return r;
+  }
+</script>

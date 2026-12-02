@@ -1,0 +1,103 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="mitm">
+  <span class="w-label">eve sits between the client and the server</span>
+  <div class="w-fig">
+    <svg viewBox="0 0 400 140" role="img" aria-label="Client, Eve and server exchanging key shares">
+      <defs>
+        <marker id="mitm-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="currentColor"></path>
+        </marker>
+      </defs>
+      <g class="mi-box"><rect x="20" y="40" width="80" height="36" rx="6"></rect><text x="60" y="63">client</text></g>
+      <g class="mi-box eve"><rect x="160" y="40" width="80" height="36" rx="6"></rect><text x="200" y="63">eve</text></g>
+      <g class="mi-box"><rect x="300" y="40" width="80" height="36" rx="6"></rect><text x="340" y="63">server</text></g>
+      <g data-out="arrows"></g>
+      <text class="mi-under" x="60" y="128" data-out="u0"></text>
+      <text class="mi-under eve" x="200" y="128" data-out="u1"></text>
+      <text class="mi-under" x="340" y="128" data-out="u2"></text>
+    </svg>
+  </div>
+  <div class="w-btns">
+    <button class="w-btn" data-act="next">Next step</button>
+    <button class="w-btn ghost" data-act="sign" aria-pressed="false">Server signs: off</button>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .mi-box rect { fill: var(--panel); stroke: var(--color-dim); stroke-width: 1.5; }
+  .w .mi-box.eve rect { stroke: #ff5c5c; }
+  .w .mi-box text { fill: currentColor; font: 600 15px var(--font-mono); text-anchor: middle; }
+  .w .mi-under { fill: var(--color-dim); font: 13px var(--font-mono); text-anchor: middle; }
+  .w .mi-under.eve { fill: #ff8a8a; }
+  .w .mi-under.bad { fill: #ff5c5c; font-weight: 700; }
+  .w .mi-arrow { stroke: currentColor; stroke-width: 2; }
+  .w .mi-label { fill: currentColor; font: 14px var(--font-mono); text-anchor: middle; }
+  .w .mi-a { color: var(--fwd); }
+  .w .mi-e { color: #ff8a8a; }
+  .w .mi-b { color: var(--grad); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  type Arrow = { from: number; to: number; text: string; cls: string };
+  type Step = { arrows: Arrow[]; under: [string, string, string]; bad?: boolean; msg: string };
+
+  const X = [100, 160, 240, 300];
+  const SHARES: Arrow[] = [
+    { from: 0, to: 1, text: "A", cls: "mi-a" },
+    { from: 1, to: 2, text: "E", cls: "mi-e" },
+  ];
+
+  const PLAIN: Step[] = [
+    { arrows: [], under: ["", "", ""], msg: "The client wants a key with the server. Eve controls the network in between. Press Next step." },
+    { arrows: SHARES, under: ["", "", ""], msg: "The client sends its share <b>A</b>. Eve keeps it and sends the server her own share <b>E</b> instead." },
+    { arrows: [{ from: 1, to: 0, text: "E", cls: "mi-e" }, { from: 2, to: 1, text: "B", cls: "mi-b" }], under: ["key with E", "has both keys", "key with E"], msg: "The server answers with <b>B</b>. Eve keeps that too and sends the client <b>E</b>. Now the client has a key shared with Eve, and so does the server." },
+    { arrows: [{ from: 0, to: 1, text: "{pwd}", cls: "mi-a" }, { from: 1, to: 2, text: "{pwd}", cls: "mi-e" }], under: ["key with E", "reads pwd", "key with E"], msg: "The client sends its password, encrypted. Eve decrypts it, reads it, encrypts it again for the server and passes it on. <b>Neither side can tell.</b> Diffie-Hellman alone doesn't say who you share the key with." },
+  ];
+
+  const SIGNED: Step[] = [
+    PLAIN[0],
+    PLAIN[1],
+    { arrows: [{ from: 1, to: 0, text: "E+sig", cls: "mi-e" }, { from: 2, to: 1, text: "B+sig", cls: "mi-b" }], under: ["", "can't sign", ""], msg: "This time the server sends <b>B</b> with its certificate and a <b>signature over the whole handshake so far</b>, made with the private key behind that certificate. Eve can swap B for E, but she can't make a new signature: she doesn't have the server's private key." },
+    { arrows: [], under: ["bad signature", "", ""], bad: true, msg: "The client checks the signature against the certificate. It doesn't match the messages the client actually saw, so the client <b>hangs up</b> before sending anything." },
+  ];
+
+  mountAll("mitm", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    const signBtn = $<HTMLButtonElement>(root, `[data-act="sign"]`);
+    let i = 0, signed = false;
+
+    const render = () => {
+      const s = (signed ? SIGNED : PLAIN)[i];
+      out("arrows").innerHTML = s.arrows.map((a) => {
+        const seg = a.from + a.to === 1 ? [X[0], X[1]] : [X[2], X[3]];
+        const [x1, x2] = a.from < a.to ? seg : [seg[1], seg[0]];
+        const y = a.from < a.to ? 50 : 68;
+        const ty = a.from < a.to ? 30 : 96;
+        return `<g class="${a.cls}"><line class="mi-arrow" x1="${x1}" y1="${y}" x2="${x2}" y2="${y}" marker-end="url(#mitm-arrow)"></line><text class="mi-label" x="${(x1 + x2) / 2}" y="${ty}">${a.text}</text></g>`;
+      }).join("");
+      s.under.forEach((t, k) => {
+        const el = out(`u${k}`);
+        el.textContent = t;
+        el.classList.toggle("bad", !!s.bad && k === 0);
+      });
+      out("msg").innerHTML = s.msg;
+      $(root, `[data-act="next"]`).textContent = i === PLAIN.length - 1 ? "Start over" : "Next step";
+    };
+
+    $(root, `[data-act="next"]`).addEventListener("click", () => { i = (i + 1) % PLAIN.length; render(); });
+    signBtn.addEventListener("click", () => {
+      signed = !signed;
+      signBtn.setAttribute("aria-pressed", String(signed));
+      signBtn.textContent = `Server signs: ${signed ? "on" : "off"}`;
+      i = 0;
+      render();
+    });
+    render();
+  });
+</script>
