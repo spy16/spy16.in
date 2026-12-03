@@ -1,0 +1,99 @@
+---
+import "../widget/widget.css";
+
+const PATTERNS = [
+  ["TTTN", "loop of 4"],
+  ["TN", "alternating"],
+  ["TTNN", "TTNN"],
+  ["TTTTTTTN", "loop of 8"],
+  ["r90", "random, 90% taken"],
+  ["r50", "random, 50/50"],
+];
+---
+
+<div class="w not-prose" data-widget="predictor-lab">
+  <span class="w-label">four predictors, one branch · last 40 guesses shown</span>
+  <div class="w-btns">
+    {PATTERNS.map(([v, label], i) => <button class="w-btn" data-pat={v} aria-pressed={i === 0 ? "true" : "false"}>{label}</button>)}
+  </div>
+  <label class="w-ctl">or type a pattern of T and N, repeated forever<input class="pl-in" data-in="custom" maxlength="16" placeholder="e.g. TTNTN" /></label>
+  <div class="lab-rows" data-out="rows"></div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .lab-rows { display: grid; gap: 0.7rem; }
+  .w .lab-row { display: grid; gap: 0.25rem; }
+  .w .lab-top { display: flex; justify-content: space-between; font: 0.8rem var(--font-mono); }
+  .w .lab-top b { font-variant-numeric: tabular-nums; }
+  .w .lab-strip { display: grid; grid-template-columns: repeat(40, 1fr); gap: 2px; }
+  .w .lab-m { height: 0.9rem; border-radius: 2px; background: var(--ok); opacity: 0.8; }
+  .w .lab-m.bad { background: #ff5c5c; opacity: 1; }
+  .w .pl-in { font: 0.95rem var(--font-mono); padding: 0.4rem 0.5rem; border-radius: 0.4rem; background: var(--panel); color: var(--color-fg); border: 1px solid var(--rule); text-transform: uppercase; }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  const RUN = 400;
+  const SHOW = 40;
+  const HIST_BITS = 4;
+
+  type Predictor = { name: string; make: () => { predict: () => boolean; update: (t: boolean) => void } };
+
+  const sat = (c: number, t: boolean) => Math.max(0, Math.min(3, c + (t ? 1 : -1)));
+
+  const PREDICTORS: Predictor[] = [
+    { name: "always guess taken", make: () => ({ predict: () => true, update: () => {} }) },
+    { name: "same as last time", make: () => { let last = true; return { predict: () => last, update: (t) => { last = t; } }; } },
+    { name: "2-bit counter", make: () => { let c = 2; return { predict: () => c >= 2, update: (t) => { c = sat(c, t); } }; } },
+    {
+      name: `last ${HIST_BITS} outcomes + counters`,
+      make: () => {
+        let h = 0;
+        const pht = new Array(1 << HIST_BITS).fill(2);
+        return {
+          predict: () => pht[h] >= 2,
+          update: (t) => { pht[h] = sat(pht[h], t); h = ((h << 1) | (t ? 1 : 0)) & ((1 << HIST_BITS) - 1); },
+        };
+      },
+    },
+  ];
+
+  mountAll("predictor-lab", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    const inp = $<HTMLInputElement>(root, `[data-in="custom"]`);
+
+    const outcomes = (pat: string): boolean[] => {
+      if (pat === "r90") return [...Array(RUN)].map(() => Math.random() < 0.9);
+      if (pat === "r50") return [...Array(RUN)].map(() => Math.random() < 0.5);
+      return [...Array(RUN)].map((_, i) => pat[i % pat.length] === "T");
+    };
+
+    const run = (pat: string, label: string) => {
+      const seq = outcomes(pat);
+      const results = PREDICTORS.map((p) => {
+        const m = p.make();
+        const marks = seq.map((t) => { const ok = m.predict() === t; m.update(t); return ok; });
+        return { name: p.name, marks, acc: marks.filter(Boolean).length / marks.length };
+      });
+      out("rows").innerHTML = results.map((r) =>
+        `<div class="lab-row"><div class="lab-top"><span>${r.name}</span><b>${(100 * r.acc).toFixed(1)}%</b></div><div class="lab-strip">${r.marks.slice(-SHOW).map((ok) => `<span class="lab-m${ok ? "" : " bad"}"></span>`).join("")}</div></div>`,
+      ).join("");
+      const best = results.reduce((a, b) => (b.acc > a.acc ? b : a));
+      out("msg").innerHTML = `${label}: ${RUN} runs of the branch. Green is a right guess, red a wrong one. Best here: <b>${best.name}</b> at ${(100 * best.acc).toFixed(1)}%.` +
+        (pat === "r50" ? " Nothing beats a coin flip on a coin flip." : "");
+    };
+
+    const buttons = root.querySelectorAll<HTMLButtonElement>("[data-pat]");
+    const press = (b?: HTMLButtonElement) => buttons.forEach((o) => o.setAttribute("aria-pressed", String(o === b)));
+    buttons.forEach((b) => b.addEventListener("click", () => { press(b); inp.value = ""; run(b.dataset.pat!, b.textContent!); }));
+    inp.addEventListener("input", () => {
+      const pat = inp.value.toUpperCase().replace(/[^TN]/g, "");
+      if (!pat) return;
+      press();
+      run(pat, pat);
+    });
+    run("TTTN", "loop of 4");
+  });
+</script>

@@ -1,0 +1,81 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="two-bit">
+  <span class="w-label">a 2-bit saturating counter</span>
+  <div class="w-fig">
+    <svg viewBox="0 0 440 120" role="img" aria-label="Four counter states from strongly not taken to strongly taken">
+      <g data-out="states"></g>
+    </svg>
+  </div>
+  <div class="w-btns">
+    <button class="w-btn" data-act="t">Branch taken</button>
+    <button class="w-btn" data-act="n">Not taken</button>
+    <button class="w-btn ghost" data-act="loop">Run a loop of 4, three times</button>
+  </div>
+  <div class="tb-hist" data-out="hist"></div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .tb-state rect { fill: var(--panel); stroke: var(--color-dim); stroke-width: 1.5; }
+  .w .tb-state.on rect { stroke-width: 3; }
+  .w .tb-state.nt.on rect { stroke: var(--grad); fill: var(--grad-soft); }
+  .w .tb-state.tk.on rect { stroke: var(--fwd); fill: var(--fwd-soft); }
+  .w .tb-state text { fill: currentColor; font: 600 15px var(--font-mono); text-anchor: middle; }
+  .w .tb-state .sub { fill: var(--color-dim); font: 12px var(--font-mono); }
+  .w .tb-split { stroke: var(--color-dim); stroke-dasharray: 3 4; }
+  .w .tb-side { fill: var(--color-dim); font: 12px var(--font-mono); text-anchor: middle; }
+  .w .tb-hist { display: flex; flex-wrap: wrap; gap: 3px; min-height: 1.6rem; font: 0.75rem var(--font-mono); }
+  .w .tb-o { width: 1.5rem; height: 1.5rem; display: grid; place-items: center; border-radius: 0.25rem; border: 1px solid var(--ok); }
+  .w .tb-o.bad { border-color: #ff5c5c; background: rgb(255 92 92 / 0.15); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  const NAMES = [["strongly", "not taken"], ["weakly", "not taken"], ["weakly", "taken"], ["strongly", "taken"]];
+  const LOOP = [true, true, true, false];
+  const RUNS = 3;
+
+  mountAll("two-bit", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    let c = 3, hist: { t: boolean; ok: boolean }[] = [];
+
+    const render = (msg: string) => {
+      out("states").innerHTML =
+        `<line class="tb-split" x1="220" y1="8" x2="220" y2="98"></line>` +
+        `<text class="tb-side" x="110" y="114">predicts not taken</text><text class="tb-side" x="330" y="114">predicts taken</text>` +
+        NAMES.map(([a, b], i) => {
+          const x = 10 + i * 107;
+          return `<g class="tb-state ${i < 2 ? "nt" : "tk"}${i === c ? " on" : ""}"><rect x="${x}" y="14" width="98" height="78" rx="8"></rect><text x="${x + 49}" y="42">${i.toString(2).padStart(2, "0")}</text><text class="sub" x="${x + 49}" y="62">${a}</text><text class="sub" x="${x + 49}" y="78">${b}</text></g>`;
+        }).join("");
+      out("hist").innerHTML = hist.slice(-24).map((h) => `<span class="tb-o${h.ok ? "" : " bad"}">${h.t ? "T" : "N"}</span>`).join("");
+      out("msg").innerHTML = msg;
+    };
+
+    const step = (t: boolean) => {
+      const pred = c >= 2;
+      hist.push({ t, ok: pred === t });
+      c = Math.max(0, Math.min(3, c + (t ? 1 : -1)));
+      return pred === t;
+    };
+
+    $(root, `[data-act="t"]`).addEventListener("click", () => {
+      const ok = step(true);
+      render(`Taken. The guess was ${ok ? "right" : "<b>wrong</b>"}. The counter moves one step right (it stops at 11).`);
+    });
+    $(root, `[data-act="n"]`).addEventListener("click", () => {
+      const ok = step(false);
+      render(`Not taken. The guess was ${ok ? "right" : "<b>wrong</b>"}. The counter moves one step left (it stops at 00).`);
+    });
+    $(root, `[data-act="loop"]`).addEventListener("click", () => {
+      c = 3; hist = [];
+      let bad = 0;
+      for (let r = 0; r < RUNS; r++) for (const t of LOOP) if (!step(t)) bad++;
+      render(`A loop branch that goes T, T, T, N, ${RUNS} times. The counter only misses the exit, <b>${bad} wrong out of ${RUNS * LOOP.length}</b>. One N moves it to "weakly taken", so the next loop is still guessed right.`);
+    });
+    render("Each branch gets a counter like this. The left half predicts not taken, the right half predicts taken. Press the buttons.");
+  });
+</script>
