@@ -1,0 +1,65 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="barrier">
+  <span class="w-label">the order other cores see your writes in</span>
+  <div class="ba-order" data-out="order"></div>
+  <div class="ba-kernel"><span class="ba-name">kernel reads the sqe as soon as it sees the new tail:</span><div class="ba-fields" data-out="seen"></div></div>
+  <div class="w-btns">
+    <button class="w-btn" data-act="run">Submit a request</button>
+    <button class="w-btn" data-act="bar" aria-pressed="false">write_barrier(): off</button>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .ba-order { display: flex; flex-wrap: wrap; gap: 0.3rem; align-items: center; font: 0.75rem var(--font-mono); min-height: 2rem; }
+  .w .ba-w { padding: 0.25rem 0.45rem; border-radius: 0.3rem; border: 1px solid var(--fwd); background: var(--fwd-soft); }
+  .w .ba-w.tail { border-color: var(--grad); background: var(--grad-soft); font-weight: 700; }
+  .w .ba-w.late { opacity: 0.45; border-style: dashed; }
+  .w .ba-sep { color: var(--color-dim); }
+  .w .ba-kernel { display: grid; gap: 0.35rem; }
+  .w .ba-name { font: 0.75rem var(--font-mono); color: var(--color-dim); }
+  .w .ba-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(6.5rem, 1fr)); gap: 0.3rem; font: 0.75rem var(--font-mono); }
+  .w .ba-f { padding: 0.3rem 0.45rem; border-radius: 0.3rem; border: 1px solid var(--ok); }
+  .w .ba-f.bad { border-color: #ff5c5c; background: rgb(255 92 92 / 0.15); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  const FIELDS: [string, string][] = [["opcode", "READV"], ["fd", "7"], ["off", "4096"], ["addr", "&iov"], ["len", "1"], ["user_data", "42"]];
+
+  mountAll("barrier", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    const barBtn = $<HTMLButtonElement>(root, `[data-act="bar"]`);
+    let barrier = false;
+
+    const shuffle = <T,>(a: T[]) => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+
+    const run = () => {
+      const names = FIELDS.map(([n]) => n);
+      const order = barrier ? [...shuffle(names), "tail"] : shuffle([...names, "tail"]);
+      const at = order.indexOf("tail");
+      out("order").innerHTML = order.map((n, i) => `<span class="ba-w${n === "tail" ? " tail" : ""}${i > at ? " late" : ""}">${n === "tail" ? "tail++" : n}</span>`).join(`<span class="ba-sep">→</span>`);
+      const before = new Set(order.slice(0, at));
+      out("seen").innerHTML = FIELDS.map(([n, v]) => `<span class="ba-f${before.has(n) ? "" : " bad"}">${n} = ${before.has(n) ? v : "??"}</span>`).join("");
+      const missing = FIELDS.length - before.size;
+      out("msg").innerHTML = missing
+        ? `The new tail became visible before <b>${missing}</b> of the fields. The kernel read a half-written request: the ?? fields hold whatever was in that slot before. Turn the barrier on.`
+        : barrier
+          ? "The fields still land in any order, but the barrier keeps every one of them ahead of tail++. The kernel always sees a complete request."
+          : "Lucky this time: tail++ happened to land last. Press it again.";
+    };
+
+    $(root, `[data-act="run"]`).addEventListener("click", run);
+    barBtn.addEventListener("click", () => {
+      barrier = !barrier;
+      barBtn.setAttribute("aria-pressed", String(barrier));
+      barBtn.textContent = `write_barrier(): ${barrier ? "on" : "off"}`;
+      run();
+    });
+    run();
+  });
+</script>

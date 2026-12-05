@@ -1,0 +1,149 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="uring-sim">
+  <span class="w-label">64 reads · toy model, each read takes 3 to 6 ticks on the device</span>
+  <div class="w-btns">
+    <button class="w-btn" data-mode="read" aria-pressed="true">read()</button>
+    <button class="w-btn" data-mode="uring" aria-pressed="false">io_uring</button>
+    <button class="w-btn" data-mode="sqpoll" aria-pressed="false">io_uring + SQPOLL</button>
+  </div>
+  <label class="w-ctl" data-out="batchCtl">requests per io_uring_enter <b data-out="batchV"></b><input type="range" data-in="batch" min="1" max="8" value="8" /></label>
+  <div class="us-lanes">
+    <div class="us-lane"><span class="us-name">SQ</span><div class="us-cells" data-out="sq"></div></div>
+    <div class="us-lane"><span class="us-name">kernel</span><div class="us-cells" data-out="fly"></div></div>
+    <div class="us-lane"><span class="us-name">CQ</span><div class="us-cells" data-out="cq"></div></div>
+  </div>
+  <div class="w-btns">
+    <button class="w-btn" data-act="play">Pause</button>
+    <button class="w-btn ghost" data-act="end">Run to the end</button>
+    <button class="w-btn ghost" data-act="reset">Reset</button>
+  </div>
+  <div class="w-readout">
+    <div class="w-cell"><span>reads done</span><b class="w-fwd" data-out="done"></b></div>
+    <div class="w-cell"><span>system calls</span><b class="w-grad" data-out="sys"></b></div>
+    <div class="w-cell"><span>ticks</span><b data-out="ticks"></b></div>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .us-lanes { display: grid; gap: 0.5rem; }
+  .w .us-lane { display: grid; grid-template-columns: 3.5rem 1fr; align-items: center; gap: 0.5rem; }
+  .w .us-name { font: 0.75rem var(--font-mono); color: var(--color-dim); }
+  .w .us-cells { display: grid; grid-template-columns: repeat(8, 1fr); gap: 3px; }
+  .w .us-c { height: 1.9rem; border: 1px solid var(--rule); border-radius: 0.3rem; display: grid; place-items: center; font: 0.68rem var(--font-mono); position: relative; overflow: hidden; }
+  .w .us-c.sq { border-color: var(--fwd); background: var(--fwd-soft); }
+  .w .us-c.cq { border-color: var(--ok); background: rgb(111 211 154 / 0.15); }
+  .w .us-c.fly { border-color: var(--grad); }
+  .w .us-c .bar { position: absolute; left: 0; bottom: 0; height: 3px; background: var(--grad); }
+</style>
+
+<script>
+  import { $, animate, mountAll } from "../widget/widget";
+
+  const TOTAL = 64;
+  const SLOTS = 8;
+  const TICK = 0.3;
+
+  type Op = { id: number; left: number; need: number };
+
+  mountAll("uring-sim", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    const batchIn = $<HTMLInputElement>(root, `[data-in="batch"]`);
+    let mode = "read";
+    let next: number, sq: number[], fly: Op[], cq: number[], done: number, sys: number, ticks: number, waiting: number, acc = 0;
+
+    const reset = () => { next = 0; sq = []; fly = []; cq = []; done = 0; sys = 0; ticks = 0; waiting = 0; };
+    const latency = () => 3 + Math.floor(Math.random() * 4);
+    const start = (id: number) => { const n = latency(); fly.push({ id, left: n, need: n }); };
+
+    const tick = () => {
+      if (done >= TOTAL) return false;
+      ticks++;
+      for (const op of fly) op.left--;
+      for (const op of fly.filter((o) => o.left <= 0)) cq.push(op.id);
+      fly = fly.filter((o) => o.left > 0);
+
+      if (mode === "read") {
+        if (cq.length) { done += cq.length; cq = []; }
+        if (!fly.length && next < TOTAL) { sys++; start(next++); }
+        return true;
+      }
+
+      if (mode === "sqpoll") {
+        done += cq.length; cq = [];
+        for (const id of sq) start(id);
+        sq = [];
+        while (next < TOTAL && sq.length + fly.length < SLOTS) sq.push(next++);
+        return true;
+      }
+
+      if (waiting) {
+        if (cq.length < waiting) return true;
+        done += cq.length; cq = []; waiting = 0;
+      }
+      if (!sq.length && next < TOTAL) {
+        const batch = +batchIn.value;
+        while (next < TOTAL && sq.length < batch) sq.push(next++);
+        return true;
+      }
+      if (sq.length) {
+        sys++;
+        waiting = sq.length;
+        for (const id of sq) start(id);
+        sq = [];
+      }
+      return true;
+    };
+
+    const cells = (items: string[]) => [...Array(SLOTS)].map((_, i) => items[i] ?? `<div class="us-c"></div>`).join("");
+
+    const render = () => {
+      out("sq").innerHTML = cells(sq.map((id) => `<div class="us-c sq">r${id}</div>`));
+      out("fly").innerHTML = cells(fly.map((o) => `<div class="us-c fly">r${o.id}<span class="bar" style="width:${(100 * (o.need - o.left)) / o.need}%"></span></div>`));
+      out("cq").innerHTML = cells(cq.map((id) => `<div class="us-c cq">r${id}</div>`));
+      out("done").textContent = `${done} / ${TOTAL}`;
+      out("sys").textContent = String(sys);
+      out("ticks").textContent = String(ticks);
+      out("batchV").textContent = batchIn.value;
+      (out("batchCtl") as HTMLElement).style.display = mode === "uring" ? "" : "none";
+      const finished = done >= TOTAL;
+      out("msg").innerHTML =
+        mode === "read"
+          ? finished
+            ? `${TOTAL} reads, <b>${sys} system calls</b>, ${ticks} ticks. One call per read, and the app sits blocked inside each one. Try io_uring.`
+            : "One read() at a time: enter the kernel, wait for the device, come back. The SQ and CQ rows stay empty."
+          : mode === "uring"
+            ? finished
+              ? `${TOTAL} reads, <b>${sys} system calls</b>, ${ticks} ticks. Each io_uring_enter submits the whole batch <b>and</b> waits for it. ${+batchIn.value === 1 ? "With a batch of 1, that's no better than read()." : "Slide the batch size down to 1 and compare."}`
+              : "The app fills the SQ, then makes one io_uring_enter call that submits them all and waits for them to finish. They run at the same time and finish in any order."
+            : finished
+              ? `${TOTAL} reads, <b>${sys} system calls</b>, ${ticks} ticks. A kernel thread watches the SQ, and the app just reads the CQ.`
+              : "A kernel thread polls the SQ, so the app only writes to memory and reads the CQ. No system calls while it stays busy.";
+    };
+
+    const playBtn = $<HTMLButtonElement>(root, `[data-act="play"]`);
+    animate(root, (dt) => {
+      acc += dt;
+      if (acc < TICK) return;
+      acc = 0;
+      if (tick()) render();
+    }, playBtn);
+
+    root.querySelectorAll<HTMLButtonElement>("[data-mode]").forEach((b) =>
+      b.addEventListener("click", () => {
+        mode = b.dataset.mode!;
+        root.querySelectorAll("[data-mode]").forEach((o) => o.setAttribute("aria-pressed", String(o === b)));
+        reset();
+        render();
+      }),
+    );
+    batchIn.addEventListener("input", () => { reset(); render(); });
+    $(root, `[data-act="end"]`).addEventListener("click", () => { while (tick()); render(); });
+    $(root, `[data-act="reset"]`).addEventListener("click", () => { reset(); render(); });
+    reset();
+    render();
+  });
+</script>

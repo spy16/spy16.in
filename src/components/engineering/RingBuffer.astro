@@ -1,0 +1,70 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="ring-buffer">
+  <span class="w-label">one ring, 8 slots · the app writes at tail, the kernel reads at head</span>
+  <div class="rb-slots" data-out="slots"></div>
+  <div class="w-btns">
+    <button class="w-btn" data-act="push">App: add a request</button>
+    <button class="w-btn" data-act="pop">Kernel: take one</button>
+    <button class="w-btn ghost" data-act="reset">Reset</button>
+  </div>
+  <div class="w-readout">
+    <div class="w-cell"><span>tail (app owns)</span><b class="w-fwd" data-out="tail"></b></div>
+    <div class="w-cell"><span>head (kernel owns)</span><b class="w-grad" data-out="head"></b></div>
+    <div class="w-cell"><span>in the ring</span><b data-out="count"></b></div>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .rb-slots { display: grid; grid-template-columns: repeat(8, 1fr); gap: 4px; }
+  .w .rb-slot { display: grid; gap: 2px; justify-items: center; font: 0.7rem var(--font-mono); color: var(--color-dim); }
+  .w .rb-box { width: 100%; height: 2.6rem; border: 1px solid var(--rule); border-radius: 0.35rem; display: grid; place-items: center; color: var(--color-fg); font-size: 0.75rem; }
+  .w .rb-box.full { background: var(--fwd-soft); border-color: var(--fwd); }
+  .w .rb-ptr { min-height: 1.1rem; font-weight: 700; }
+  .w .rb-ptr .t { color: var(--fwd); }
+  .w .rb-ptr .h { color: var(--grad); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  const SIZE = 8;
+  const MASK = SIZE - 1;
+
+  mountAll("ring-buffer", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    let head = 0, tail = 0, slots: string[] = Array(SIZE).fill("");
+
+    const render = (msg: string) => {
+      out("slots").innerHTML = slots.map((s, i) => {
+        const live = tail - head > 0 && ((i - head) & MASK) < tail - head;
+        const ptr = `${(tail & MASK) === i ? `<span class="t">T</span>` : ""}${(head & MASK) === i ? `<span class="h">H</span>` : ""}`;
+        return `<div class="rb-slot"><span class="rb-ptr">${ptr}</span><div class="rb-box${live ? " full" : ""}">${live ? s : ""}</div><span>${i}</span></div>`;
+      }).join("");
+      out("tail").textContent = String(tail);
+      out("head").textContent = String(head);
+      out("count").textContent = `${tail - head} / ${SIZE}`;
+      out("msg").innerHTML = msg;
+    };
+
+    $(root, `[data-act="push"]`).addEventListener("click", () => {
+      if (tail - head === SIZE) return render(`Full: tail − head = ${SIZE}. The app has to wait for the kernel to take some.`);
+      const i = tail & MASK;
+      slots[i] = `r${tail}`;
+      tail++;
+      render(`The app wrote request r${tail - 1} into slot ${tail - 1} & ${MASK} = <b>${i}</b>, then moved tail to ${tail}. Nobody else ever writes tail.`);
+    });
+    $(root, `[data-act="pop"]`).addEventListener("click", () => {
+      if (head === tail) return render("Empty: head = tail. Nothing to take.");
+      const i = head & MASK;
+      const r = slots[i];
+      head++;
+      render(`The kernel took ${r} from slot ${head - 1} & ${MASK} = <b>${i}</b>, then moved head to ${head}. Nobody else ever writes head.`);
+    });
+    $(root, `[data-act="reset"]`).addEventListener("click", () => { head = 0; tail = 0; slots = Array(SIZE).fill(""); render("Empty ring."); });
+    render("The counters only ever go up. The slot is the counter masked with size − 1, so it wraps around for free. Add a few, take a few, and keep going past 8.");
+  });
+</script>
