@@ -1,0 +1,131 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="bgp-sim">
+  <span class="w-label">8 networks · where does traffic for 203.0.113.10 go?</span>
+  <div class="w-fig">
+    <svg viewBox="0 0 440 300" role="img" aria-label="Eight autonomous systems passing route announcements">
+      <g data-out="edges"></g>
+      <g data-out="nodes"></g>
+    </svg>
+  </div>
+  <div class="w-btns">
+    <button class="w-btn" data-act="announce">AS1 announces /24</button>
+    <button class="w-btn ghost" data-act="hijack">AS8 announces the same /24</button>
+    <button class="w-btn ghost" data-act="specific">AS8 announces two /25s</button>
+    <button class="w-btn ghost" data-act="withdraw">AS1 withdraws</button>
+    <button class="w-btn ghost" data-act="reset">Reset</button>
+  </div>
+  <div class="w-readout">
+    <div class="w-cell"><span>traffic to AS1</span><b class="w-fwd" data-out="to1"></b></div>
+    <div class="w-cell"><span>traffic to AS8</span><b style="color:#ff8a8a" data-out="to8"></b></div>
+    <div class="w-cell"><span>loops dropped</span><b data-out="loops"></b></div>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .bg-edge { stroke: var(--rule); stroke-width: 2; }
+  .w .bg-node circle { fill: var(--panel); stroke: var(--color-dim); stroke-width: 2; }
+  .w .bg-node.to1 circle { fill: var(--fwd-soft); stroke: var(--fwd); }
+  .w .bg-node.to8 circle { fill: rgb(255 92 92 / 0.18); stroke: #ff5c5c; }
+  .w .bg-node.origin circle { stroke-width: 4; }
+  .w .bg-node text { fill: currentColor; font: 700 15px var(--font-mono); text-anchor: middle; }
+  .w .bg-node .path { fill: var(--color-dim); font: 13px var(--font-mono); }
+</style>
+
+<script>
+  import { $, animate, mountAll } from "../widget/widget";
+
+  const POS: Record<number, [number, number]> = { 1: [45, 150], 2: [135, 65], 3: [135, 235], 4: [225, 65], 5: [225, 235], 6: [315, 65], 7: [315, 235], 8: [395, 150] };
+  const EDGES: [number, number][] = [[1, 2], [1, 3], [2, 4], [3, 5], [4, 5], [4, 6], [5, 7], [6, 7], [6, 8], [7, 8]];
+  const ASES = [1, 2, 3, 4, 5, 6, 7, 8];
+  const TICK = 0.7;
+  const P24 = "/24", LO25 = "/25";
+
+  type Path = number[] | null;
+
+  mountAll("bgp-sim", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    const nbrs = (a: number) => EDGES.flatMap(([x, y]) => (x === a ? [y] : y === a ? [x] : []));
+    let origins: Record<string, Set<number>>, best: Record<string, Record<number, Path>>, loops: number, rounds: number, settled: boolean, note: string, acc = 0;
+
+    const reset = () => {
+      origins = { [P24]: new Set(), [LO25]: new Set() };
+      best = { [P24]: {}, [LO25]: {} };
+      loops = 0; rounds = 0; settled = true; note = "Nobody announces anything yet. Press <b>AS1 announces /24</b>.";
+    };
+
+    const better = (a: number[], b: Path) => !b || a.length < b.length || (a.length === b.length && a[0] < b[0]);
+
+    const round = () => {
+      let changed = false;
+      for (const pfx of [P24, LO25]) {
+        const prev = best[pfx], next: Record<number, Path> = {};
+        for (const as of ASES) {
+          let pick: Path = origins[pfx].has(as) ? [] : null;
+          if (!pick) for (const n of nbrs(as)) {
+            const p = prev[n];
+            if (!p) continue;
+            const path = [n, ...p];
+            if (path.includes(as)) { loops++; continue; }
+            if (better(path, pick)) pick = path;
+          }
+          next[as] = pick;
+          if (JSON.stringify(pick) !== JSON.stringify(prev[as] ?? null)) changed = true;
+        }
+        best[pfx] = next;
+      }
+      return changed;
+    };
+
+    const dest = (as: number): number | null => {
+      const p = best[LO25][as] ?? best[P24][as];
+      if (!p) return null;
+      return p.length ? p[p.length - 1] : as;
+    };
+
+    const render = () => {
+      out("edges").innerHTML = EDGES.map(([a, b]) => `<line class="bg-edge" x1="${POS[a][0]}" y1="${POS[a][1]}" x2="${POS[b][0]}" y2="${POS[b][1]}"></line>`).join("");
+      out("nodes").innerHTML = ASES.map((as) => {
+        const [x, y] = POS[as];
+        const d = dest(as);
+        const p = best[LO25][as] ?? best[P24][as];
+        const label = p === undefined || p === null ? "no route" : p.length ? p.join(" ") : "origin";
+        const ly = y < 150 ? y - 30 : y + 40;
+        const isOrigin = origins[P24].has(as) || origins[LO25].has(as);
+        return `<g class="bg-node${d === 1 ? " to1" : d === 8 ? " to8" : ""}${isOrigin ? " origin" : ""}"><circle cx="${x}" cy="${y}" r="22"></circle><text x="${x}" y="${y + 5}">AS${as}</text><text class="path" x="${x}" y="${ly}">${label}</text></g>`;
+      }).join("");
+      out("to1").textContent = String(ASES.filter((a) => dest(a) === 1).length);
+      out("to8").textContent = String(ASES.filter((a) => dest(a) === 8).length);
+      out("loops").textContent = String(loops);
+      out("msg").innerHTML = settled ? note : `Round ${rounds}: every network tells its neighbours its best path, with its own number in front.`;
+    };
+
+    const start = (msg: string) => { note = msg; settled = false; rounds = 0; render(); };
+
+    animate(root, (dt) => {
+      if (settled) return;
+      acc += dt;
+      if (acc < TICK) return;
+      acc = 0;
+      rounds++;
+      if (!round()) settled = true;
+      render();
+    });
+
+    $(root, `[data-act="announce"]`).addEventListener("click", () => { origins[P24].add(1); start("Every network now has a path to AS1. The grey text is the AS path each one picked: the shortest, ties broken by the lower neighbour number here."); });
+    $(root, `[data-act="hijack"]`).addEventListener("click", () => { origins[P24].add(8); start("Two origins for the same /24. Each network picks the shorter AS path, so the ones closer to AS8 now send traffic there. Nobody checked that AS8 owns the address."); });
+    $(root, `[data-act="specific"]`).addEventListener("click", () => { origins[LO25].add(8); start("A /25 is more specific than the /24, so it wins by <b>longest match</b>, no matter how long its path is. Every network sends 203.0.113.10 to AS8."); });
+    $(root, `[data-act="withdraw"]`).addEventListener("click", () => {
+      origins[P24].delete(1);
+      start(origins[P24].has(8) || origins[LO25].has(8)
+        ? "AS1 stopped announcing, so the only routes left lead to AS8."
+        : "AS1 stopped announcing. Watch the networks briefly switch to longer paths through each other before loop detection throws them all out and the routes are gone.");
+    });
+    $(root, `[data-act="reset"]`).addEventListener("click", () => { reset(); render(); });
+    reset();
+    render();
+  });
+</script>

@@ -1,0 +1,82 @@
+---
+import "../widget/widget.css";
+
+const STEPS = ["before", "18:47", "20:07", "20:18", "21:01"];
+---
+
+<div class="w not-prose" data-widget="yt-hijack">
+  <span class="w-label">24 feb 2008 (utc) · where does 208.65.153.238 go?</span>
+  <div class="w-btns">
+    {STEPS.map((s, i) => <button class="w-btn" data-step={i} aria-pressed={i === 0 ? "true" : "false"}>{s}</button>)}
+  </div>
+  <div class="yt-addr" data-out="addr"></div>
+  <div class="yt-routes" data-out="routes"></div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .yt-addr { font: 0.78rem var(--font-mono); color: var(--color-dim); }
+  .w .yt-routes { display: grid; gap: 0.4rem; }
+  .w .yt-r { border: 1px solid var(--rule); border-radius: 0.45rem; padding: 0.45rem 0.6rem; display: grid; gap: 0.2rem; font: 0.78rem var(--font-mono); }
+  .w .yt-r.win { border-color: var(--ok); box-shadow: 0 0 0 1px var(--ok); }
+  .w .yt-r.tie { border-color: var(--grad); box-shadow: 0 0 0 1px var(--grad); }
+  .w .yt-r.miss { opacity: 0.45; }
+  .w .yt-top { display: flex; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; }
+  .w .yt-bits { letter-spacing: 0.04em; overflow-wrap: anywhere; }
+  .w .yt-bits .m { color: var(--ok); }
+  .w .yt-bits .x { color: #ff5c5c; }
+  .w .yt-bits .d { color: var(--color-dim); opacity: 0.5; }
+  .w .yt-who.yt { color: var(--fwd); }
+  .w .yt-who.pk { color: #ff8a8a; }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  const ADDR = "208.65.153.238";
+  type Route = { prefix: string; len: number; who: "yt" | "pk"; as: string };
+  const YT22: Route = { prefix: "208.65.152.0", len: 22, who: "yt", as: "AS36561 (YouTube)" };
+  const PK24: Route = { prefix: "208.65.153.0", len: 24, who: "pk", as: "AS17557 (Pakistan Telecom)" };
+  const YT24: Route = { prefix: "208.65.153.0", len: 24, who: "yt", as: "AS36561 (YouTube)" };
+  const YT25a: Route = { prefix: "208.65.153.0", len: 25, who: "yt", as: "AS36561 (YouTube)" };
+  const YT25b: Route = { prefix: "208.65.153.128", len: 25, who: "yt", as: "AS36561 (YouTube)" };
+
+  const STEPS: { routes: Route[]; msg: string }[] = [
+    { routes: [YT22], msg: "YouTube announces 208.65.152.0/22. youtube.com's address is inside it, so traffic goes to YouTube." },
+    { routes: [YT22, PK24], msg: "Pakistan Telecom starts announcing 208.65.153.0/24, and its upstream PCCW passes it on. Both routes cover the address, but the /24 matches <b>more bits</b>. Routers pick the longest match, so YouTube traffic goes to Pakistan." },
+    { routes: [YT22, PK24, YT24], msg: "YouTube announces the same /24. Now two routes tie on length, and normal BGP preferences like the shortest AS path decide. Some networks still pick Pakistan." },
+    { routes: [YT22, PK24, YT24, YT25a, YT25b], msg: "YouTube announces two /25s. Wherever they arrive, they are the longest match and win. (They reached fewer networks than the /24: RIPE's collectors saw the /25 at 21 peers, against 105 for the /24.)" },
+    { routes: [YT22, YT24, YT25a, YT25b], msg: "PCCW withdraws the routes from Pakistan Telecom. The hijack is over, 2 hours and 14 minutes after it started." },
+  ];
+
+  const bits = (ip: string) => ip.split(".").map((o) => (+o).toString(2).padStart(8, "0")).join("");
+  const A = bits(ADDR);
+
+  mountAll("yt-hijack", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+
+    const show = (i: number) => {
+      const s = STEPS[i];
+      const covers = (r: Route) => bits(r.prefix).slice(0, r.len) === A.slice(0, r.len);
+      const best = Math.max(...s.routes.filter(covers).map((r) => r.len));
+      const winners = s.routes.filter((r) => covers(r) && r.len === best);
+      out("addr").innerHTML = `address ${ADDR} = <span class="yt-bits">${A.match(/.{8}/g)!.join(" ")}</span>`;
+      out("routes").innerHTML = s.routes.map((r) => {
+        const p = bits(r.prefix);
+        const b = [...p].map((c, k) => (k < r.len ? `<span class="${c === A[k] ? "m" : "x"}">${c}</span>` : `<span class="d">·</span>`));
+        const groups = [0, 1, 2, 3].map((g) => b.slice(g * 8, g * 8 + 8).join("")).join(" ");
+        const cls = !covers(r) ? "miss" : winners.includes(r) ? (winners.length > 1 ? "tie" : "win") : "";
+        return `<div class="yt-r ${cls}"><div class="yt-top"><b>${r.prefix}/${r.len}</b><span class="yt-who ${r.who}">${r.as}</span></div><span class="yt-bits">${groups}</span></div>`;
+      }).join("");
+      out("msg").innerHTML = s.msg;
+    };
+
+    root.querySelectorAll<HTMLButtonElement>("[data-step]").forEach((b) =>
+      b.addEventListener("click", () => {
+        root.querySelectorAll("[data-step]").forEach((o) => o.setAttribute("aria-pressed", String(o === b)));
+        show(+b.dataset.step!);
+      }),
+    );
+    show(0);
+  });
+</script>
