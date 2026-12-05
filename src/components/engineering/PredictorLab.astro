@@ -2,21 +2,21 @@
 import "../widget/widget.css";
 
 const PATTERNS = [
-  ["TTTN", "loop of 4"],
-  ["TN", "alternating"],
-  ["TTNN", "TTNN"],
-  ["TTTTTTTN", "loop of 8"],
-  ["r90", "random, 90% taken"],
-  ["r50", "random, 50/50"],
+  ["TTTN", "loop of 4: YYYN"],
+  ["TN", "alternating: YN"],
+  ["TTNN", "YYNN"],
+  ["TTTTTTTN", "loop of 8: YYYYYYYN"],
+  ["r90", "random, mostly Y"],
+  ["r50", "coin flip"],
 ];
 ---
 
 <div class="w not-prose" data-widget="predictor-lab">
-  <span class="w-label">four predictors, one branch · last 40 guesses shown</span>
+  <span class="w-label">four ways to guess the same if · last 40 guesses</span>
   <div class="w-btns">
     {PATTERNS.map(([v, label], i) => <button class="w-btn" data-pat={v} aria-pressed={i === 0 ? "true" : "false"}>{label}</button>)}
   </div>
-  <label class="w-ctl">or type a pattern of T and N, repeated forever<input class="pl-in" data-in="custom" maxlength="16" placeholder="e.g. TTNTN" /></label>
+  <label class="w-ctl">or type your own pattern of Y and N, it repeats forever<input class="pl-in" data-in="custom" maxlength="16" placeholder="e.g. YYNYN" /></label>
   <div class="lab-rows" data-out="rows"></div>
   <p class="w-explain" data-out="msg"></p>
 </div>
@@ -44,11 +44,11 @@ const PATTERNS = [
   const sat = (c: number, t: boolean) => Math.max(0, Math.min(3, c + (t ? 1 : -1)));
 
   const PREDICTORS: Predictor[] = [
-    { name: "always guess taken", make: () => ({ predict: () => true, update: () => {} }) },
+    { name: "always guess yes", make: () => ({ predict: () => true, update: () => {} }) },
     { name: "same as last time", make: () => { let last = true; return { predict: () => last, update: (t) => { last = t; } }; } },
-    { name: "2-bit counter", make: () => { let c = 2; return { predict: () => c >= 2, update: (t) => { c = sat(c, t); } }; } },
+    { name: "mood meter", make: () => { let c = 2; return { predict: () => c >= 2, update: (t) => { c = sat(c, t); } }; } },
     {
-      name: `last ${HIST_BITS} outcomes + counters`,
+      name: `mood meter per pattern (last ${HIST_BITS})`,
       make: () => {
         let h = 0;
         const pht = new Array(1 << HIST_BITS).fill(2);
@@ -81,19 +81,19 @@ const PATTERNS = [
         `<div class="lab-row"><div class="lab-top"><span>${r.name}</span><b>${(100 * r.acc).toFixed(1)}%</b></div><div class="lab-strip">${r.marks.slice(-SHOW).map((ok) => `<span class="lab-m${ok ? "" : " bad"}"></span>`).join("")}</div></div>`,
       ).join("");
       const best = results.reduce((a, b) => (b.acc > a.acc ? b : a));
-      out("msg").innerHTML = `${label}: ${RUN} runs of the branch. Green is a right guess, red a wrong one. Best here: <b>${best.name}</b> at ${(100 * best.acc).toFixed(1)}%.` +
-        (pat === "r50" ? " Nothing beats a coin flip on a coin flip." : "");
+      out("msg").innerHTML = `${label}, ${RUN} times. Green is a right guess, red a wrong one. Best: <b>${best.name}</b> at ${(100 * best.acc).toFixed(1)}%.` +
+        (pat === "r50" ? " Nobody can guess a coin flip." : "");
     };
 
     const buttons = root.querySelectorAll<HTMLButtonElement>("[data-pat]");
     const press = (b?: HTMLButtonElement) => buttons.forEach((o) => o.setAttribute("aria-pressed", String(o === b)));
     buttons.forEach((b) => b.addEventListener("click", () => { press(b); inp.value = ""; run(b.dataset.pat!, b.textContent!); }));
     inp.addEventListener("input", () => {
-      const pat = inp.value.toUpperCase().replace(/[^TN]/g, "");
+      const pat = inp.value.toUpperCase().replace(/[^YN]/g, "").replace(/Y/g, "T");
       if (!pat) return;
       press();
-      run(pat, pat);
+      run(pat, pat.replace(/T/g, "Y"));
     });
-    run("TTTN", "loop of 4");
+    run("TTTN", "loop of 4: YYYN");
   });
 </script>

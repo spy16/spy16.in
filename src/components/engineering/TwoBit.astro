@@ -3,15 +3,15 @@ import "../widget/widget.css";
 ---
 
 <div class="w not-prose" data-widget="two-bit">
-  <span class="w-label">a 2-bit saturating counter</span>
+  <span class="w-label">a mood meter for one if</span>
   <div class="w-fig">
     <svg viewBox="0 0 440 120" role="img" aria-label="Four counter states from strongly not taken to strongly taken">
       <g data-out="states"></g>
     </svg>
   </div>
   <div class="w-btns">
-    <button class="w-btn" data-act="t">Branch taken</button>
-    <button class="w-btn" data-act="n">Not taken</button>
+    <button class="w-btn" data-act="t">The if was true</button>
+    <button class="w-btn" data-act="n">The if was false</button>
     <button class="w-btn ghost" data-act="loop">Run a loop of 4, three times</button>
   </div>
   <div class="tb-hist" data-out="hist"></div>
@@ -35,7 +35,7 @@ import "../widget/widget.css";
 <script>
   import { $, mountAll } from "../widget/widget";
 
-  const NAMES = [["strongly", "not taken"], ["weakly", "not taken"], ["weakly", "taken"], ["strongly", "taken"]];
+  const NAMES = [["sure", "no"], ["probably", "no"], ["probably", "yes"], ["sure", "yes"]];
   const LOOP = [true, true, true, false];
   const RUNS = 3;
 
@@ -46,12 +46,12 @@ import "../widget/widget.css";
     const render = (msg: string) => {
       out("states").innerHTML =
         `<line class="tb-split" x1="220" y1="8" x2="220" y2="98"></line>` +
-        `<text class="tb-side" x="110" y="114">predicts not taken</text><text class="tb-side" x="330" y="114">predicts taken</text>` +
+        `<text class="tb-side" x="110" y="114">guesses no</text><text class="tb-side" x="330" y="114">guesses yes</text>` +
         NAMES.map(([a, b], i) => {
           const x = 10 + i * 107;
-          return `<g class="tb-state ${i < 2 ? "nt" : "tk"}${i === c ? " on" : ""}"><rect x="${x}" y="14" width="98" height="78" rx="8"></rect><text x="${x + 49}" y="42">${i.toString(2).padStart(2, "0")}</text><text class="sub" x="${x + 49}" y="62">${a}</text><text class="sub" x="${x + 49}" y="78">${b}</text></g>`;
+          return `<g class="tb-state ${i < 2 ? "nt" : "tk"}${i === c ? " on" : ""}"><rect x="${x}" y="14" width="98" height="78" rx="8"></rect><text class="sub" x="${x + 49}" y="44">${a}</text><text x="${x + 49}" y="68">${b}</text></g>`;
         }).join("");
-      out("hist").innerHTML = hist.slice(-24).map((h) => `<span class="tb-o${h.ok ? "" : " bad"}">${h.t ? "T" : "N"}</span>`).join("");
+      out("hist").innerHTML = hist.slice(-24).map((h) => `<span class="tb-o${h.ok ? "" : " bad"}">${h.t ? "Y" : "N"}</span>`).join("");
       out("msg").innerHTML = msg;
     };
 
@@ -64,18 +64,18 @@ import "../widget/widget.css";
 
     $(root, `[data-act="t"]`).addEventListener("click", () => {
       const ok = step(true);
-      render(`Taken. The guess was ${ok ? "right" : "<b>wrong</b>"}. The counter moves one step right (it stops at 11).`);
+      render(`True. The guess was ${ok ? "right" : "<b>wrong</b>"}. The meter moves one step right (it stops at the end).`);
     });
     $(root, `[data-act="n"]`).addEventListener("click", () => {
       const ok = step(false);
-      render(`Not taken. The guess was ${ok ? "right" : "<b>wrong</b>"}. The counter moves one step left (it stops at 00).`);
+      render(`False. The guess was ${ok ? "right" : "<b>wrong</b>"}. The meter moves one step left (it stops at the end).`);
     });
     $(root, `[data-act="loop"]`).addEventListener("click", () => {
       c = 3; hist = [];
       let bad = 0;
       for (let r = 0; r < RUNS; r++) for (const t of LOOP) if (!step(t)) bad++;
-      render(`A loop branch that goes T, T, T, N, ${RUNS} times. The counter only misses the exit, <b>${bad} wrong out of ${RUNS * LOOP.length}</b>. One N moves it to "weakly taken", so the next loop is still guessed right.`);
+      render(`The loop's if goes yes, yes, yes, no, ${RUNS} times over. The meter only misses the last one of each round: <b>${bad} wrong out of ${RUNS * LOOP.length}</b>. One no only moves it to "probably yes", so the next round still starts right.`);
     });
-    render("Each branch gets a counter like this. The left half predicts not taken, the right half predicts taken. Press the buttons.");
+    render("Every if in your program gets a little meter like this. Left half guesses no, right half guesses yes. Press the buttons.");
   });
 </script>
