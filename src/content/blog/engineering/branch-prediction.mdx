@@ -1,17 +1,17 @@
 ---
-title: "Your CPU is guessing, all the time"
+title: "Branch prediction: how your CPU guesses the future"
 pubDate: 2026-12-03
 publish: true
 description: |
-  Sort an array and the same loop over it runs faster. The reason is that your CPU guesses the answer to every if before it knows it.
+  Your CPU starts running the code after an if before it knows which way the if goes. This post walks through how it guesses, and what a wrong guess costs.
 tags: [deep-tech, hardware, cpu, perf]
 ---
 
-import Pipeline from "../../../components/engineering/Pipeline.astro";
-import TwoBit from "../../../components/engineering/TwoBit.astro";
-import PredictorLab from "../../../components/engineering/PredictorLab.astro";
+import PipelineSteps from "../../../components/engineering/PipelineSteps.astro";
+import CounterSteps from "../../../components/engineering/CounterSteps.astro";
+import HistorySteps from "../../../components/engineering/HistorySteps.astro";
 
-Here is a weird one. Take this loop:
+Take this loop:
 
 ```c
 for (int i = 0; i < n; i++)
@@ -19,109 +19,127 @@ for (int i = 0; i < n; i++)
         sum += data[i];
 ```
 
-Run it over an array of random numbers. Now sort the array and run it again. Same numbers, same loop, same answer. But the sorted one is faster. It's a famous Stack Overflow question [^1].
+Run it on an array of random numbers. Then sort the array and run it again. Same numbers, same work, same result. But the sorted version runs faster [^1].
 
-Nothing in the code cares about the order. So who does? The CPU. It turns out your CPU is **guessing** the answer to that `if`, and the guess is much easier when the data is sorted.
+Nothing in the code cares about order. The CPU does. It **guesses** which way every `if` goes before it actually knows, and sorted data is much easier to guess.
 
-Let's see why a CPU would guess at all.
+## The pipeline
 
-## A CPU is an assembly line
+A CPU doesn't run one instruction from start to finish before touching the next. Each instruction goes through stages: **fetch** it from memory, **decode** it, **execute** it, and so on. Like an assembly line, each stage works on a different instruction at the same time. While one instruction executes, the next one is being decoded and the one after that is being fetched [^2].
 
-Think of a sandwich shop with one long counter. One person takes the bread, the next adds the filling, the next wraps it, the next hands it over. Each sandwich passes every station. But nobody waits for a sandwich to be finished before starting the next one. While sandwich 1 is being wrapped, sandwich 2 is getting its filling and sandwich 3 is just getting its bread.
+That's the **pipeline**. When it's full, one instruction finishes every cycle, even though each one takes several cycles end to end.
 
-A CPU runs instructions the same way. Each instruction goes through a row of steps, and a new one enters the row every tick, while the earlier ones are still moving along [^2]. Modern CPUs have long rows, so lots of instructions are in flight at once.
+## The problem with branches
 
-## Then comes an if
+Our `if` compiles to a **branch**: an instruction that either jumps somewhere else (**taken**) or falls through to the next line (**not taken**). For `if (x >= 128) sum += x`, the compiler emits "jump over the add if x < 128".
 
-Now a customer says: "I'll tell you later whether I want cheese."
+Here's the catch. The branch only knows its answer when it reaches the **execute** stage. But the fetch stage needs to know what to fetch **next cycle**. It can't wait, or the pipeline sits empty.
 
-The shop has a problem. The next sandwiches are already being started behind this one. Should they plan for cheese or not? They don't know yet. Stopping the whole counter to wait would waste everyone's time.
+So the CPU **predicts**. It picks a direction and keeps fetching and decoding down that path as if the guess were right. This is **speculative execution** [^2]:
 
-That's exactly what an `if` does to the CPU. The answer to `data[i] >= 128` only comes out near the end of the row. But the CPU has to decide **now** what to feed in next: the `sum += data[i]` line, or the next round of the loop.
+1. If the guess was right, nothing is lost. The pipeline never stopped.
+2. If it was wrong, everything fetched after the branch is thrown away (the pipeline is **flushed**), and fetching restarts at the right address. That's a **branch misprediction**.
 
-So it guesses. It picks one side and keeps going as if the guess were right [^2].
+Step through it, one cycle at a time. Try both cases:
 
-1. Guess right: nothing lost, the line never stopped.
-2. Guess wrong: everything that came in after the `if` was built on a wrong guess. It all gets thrown away, and the line starts again from the right place.
+<PipelineSteps />
 
-That throw-away is not cheap. On recent AMD CPUs, one wrong guess costs about 15 to 25 ticks [^2]. That's 15 to 25 ticks where the CPU did nothing useful.
+In this toy pipeline, a misprediction costs 2 cycles, because the branch is decided in stage 3. In general, the cost is roughly the length of the pipeline [^2]. Real CPUs have much deeper pipelines: on recent AMD cores, a misprediction costs about 15 to 25 cycles [^2].
 
-Here is a tiny 8-step line running our loop. Each box is one instruction moving right, one step per tick. Watch it on sorted data, then switch to shuffled:
+Now the sorted array makes sense. Sorted, our branch goes not taken, not taken, ... for the first half, then taken, taken, ... for the rest. Easy to predict. Random, it's a coin flip, and half the guesses throw away 15+ cycles of work.
 
-<Pipeline />
+So how does the CPU make its guess? It learns from what each branch did before.
 
-With sorted data, the `if` says no, no, no... for the first half, then yes, yes, yes... for the second half. Easy to guess. With shuffled data it's a coin flip, and every wrong guess throws work away. That's the whole Stack Overflow mystery.
+## 1-bit: same as last time
 
-So how does the CPU make its guess?
+The simplest predictor keeps one bit per branch: what it did last time. Predict that again.
 
-## Guess 1: same as last time
+That works for branches that almost always go one way. But think of a loop that runs 4 times, and the whole loop runs again and again. The branch at the bottom ("jump back to the top?") goes:
 
-The simplest idea: for each `if`, remember what it did last time, and guess that again.
+```
+T T T N  T T T N  T T T N ...
+```
 
-That works well for an `if` that almost always goes the same way. But look at a loop that runs 4 times, and then runs again, over and over. Its "keep looping?" check goes:
+The 1-bit predictor misses the **N** (last time was T). Then it misses the next **T** too (last time was N). Two misses per run of the loop.
 
-> yes, yes, yes, **no**, yes, yes, yes, **no**, ...
+## 2-bit saturating counter
 
-"Same as last time" gets the **no** wrong, because last time was yes. Then it gets the next **yes** wrong too, because last time was no. Two wrong guesses every round, for a pattern that's dead simple.
+The fix is to not change your mind after a single surprise. Give each branch a 2-bit counter with four states [^2] [^3]:
 
-## Guess 2: don't change your mind so fast
+```
+strongly not taken  ←→  weakly not taken  ←→  weakly taken  ←→  strongly taken
+```
 
-Fix: don't flip your guess after one surprise. Give each `if` a little **mood meter** with four positions [^2] [^3]:
+Taken moves it one step right, not taken one step left. It **saturates**: it stops at the ends. The two right states predict taken, the two left ones predict not taken.
 
-> sure no · probably no · probably yes · sure yes
+Now the loop exit only moves the counter from "strongly taken" to "weakly taken". It still predicts taken for the next run, and it's right. Step through the same loop with both predictors:
 
-Every time the `if` is true, the meter moves one step right. Every time it's false, one step left. It guesses yes if it's on the right half, and no on the left.
+<CounterSteps />
 
-Now one **no** at the end of the loop only moves it from "sure yes" to "probably yes". It still guesses yes next time, and it's right. Try it:
+Most branches in real programs lean heavily one way, so this simple counter already does well: about 93.5% correct on a classic benchmark suite [^3].
 
-<TwoBit />
+But there are patterns it can't learn at all.
 
-One wrong guess per round instead of two. In real programs, most `if`s lean strongly one way [^3], so this simple meter already gets most guesses right. On the test programs of a 1993 study, it got 93.5% right [^3].
+## Learning patterns with history
 
-93.5% sounds great. But with 15+ ticks thrown away per miss, the other 6.5% still hurts. And there's a pattern the meter can't handle at all.
+Take a branch that alternates: T N T N ... A single counter just bounces between "weakly taken" and "weakly not taken", and it's right only half the time [^2].
 
-## Guess 3: spot the pattern
+The pattern is obvious though: after a T comes an N, after an N comes a T. To learn that, the predictor needs to know what happened **recently**. So it keeps two things [^2]:
 
-Take an `if` that alternates: yes, no, yes, no, ...
+1. A **history register**: the last few outcomes of this branch, as bits. With 2 bits, it's one of NN, NT, TN or TT.
+2. A **pattern table**: one 2-bit counter for each possible history.
 
-The meter just wobbles between "probably no" and "probably yes", and it's wrong about half the time, or even every single time depending on where it starts [^2].
+To predict, it uses the history to pick a counter, and asks that counter. Each counter only learns "what comes after this particular history". Step through the alternating branch:
 
-A person would spot this in a second: "after a yes comes a no, after a no comes a yes". So let's do what the person does. Remember the **last few answers** of this `if`, and keep a separate mood meter for each pattern you've seen [^2].
+<HistorySteps />
 
-1. The meter for "last answer was yes" learns that a no comes next.
-2. The meter for "last answer was no" learns that a yes comes next.
+After one miss to warm up, it's right every time. More history bits learn longer patterns: with n bits, any repeating pattern of length n + 1 or less is predicted perfectly once it has warmed up [^2].
 
-After a short warm-up, it's right every time.
+Here is how the three predictors do on a few patterns, from a quick simulation (400 branches each, 4 bits of history, warm-up included):
 
-With the last 4 answers, it can learn any repeating pattern up to 5 long, like yes, yes, no, yes, no [^2]. Here are all four guessing methods on the same `if`. Pick a pattern, or type your own:
+| Pattern | 1-bit | 2-bit counter | history + counters |
+| --- | --- | --- | --- |
+| `TTTN` (loop of 4) | 50% | 75% | 99.8% |
+| `TN` (alternating) | 0.3% | 50% | 99.5% |
+| `TTNN` | 50% | 25% | 99.5% |
+| `TTTTTTTN` (loop of 8) | 75% | 87.5% | 87.5% |
+| random 50/50 | ~50% | ~50% | ~50% |
 
-<PredictorLab />
+The loop of 8 has a period of 8, longer than 4 + 1. Four Ts in a row can be followed by a T or an N, so 4 bits of history can't tell them apart.
 
-A few things to notice:
+## What real CPUs add
 
-1. On **alternating** and **YYNN**, the plain mood meter is bad. Pattern memory gets nearly everything right.
-2. On the **loop of 8**, pattern memory is no better than the meter. Four yeses in a row can be followed by a yes or a no, so remembering 4 answers isn't enough. It would need more.
-3. On the **coin flip**, everyone is stuck near 50%.
+Two more ideas get you most of the rest of the way:
 
-Real CPUs go further. They also look at what **other** `if`s just did, since `if`s are often related, and they mix several guessers together. A 1993 design that combined two of them got 98.1% right [^3]. What today's CPUs do exactly isn't public, but it's built from the same ideas: meters, patterns, and lots of them.
+1. **Global history.** Branches are often related: if `x > 0` was false, a later `x > 5` will be false too. So predictors also keep the outcomes of the last several branches **in the program**, not just this one, and use that to pick a counter. Many CPUs use 8 to 16 bits of it [^2]. To stop unrelated branches from fighting over the same counters, the history is combined with the branch's address, e.g., by XORing them (**gshare**) [^3].
+2. **Combining predictors.** Different predictors are good at different branches. So keep two, plus a small table that learns, per branch, which one to trust. That reached 98.1% on the same benchmarks where the 2-bit counter got 93.5% [^3].
+
+The exact designs in today's CPUs aren't public, but they're built from these same parts: counters, history and tables.
 
 ## Back to the sorted array
 
-No method can guess a coin flip. With shuffled data, `data[i] >= 128` **is** a coin flip, so about half the guesses are wrong, whatever the hardware [^2].
+No predictor can learn a coin flip. On random data, `data[i] >= 128` **is** a coin flip, so about half the predictions are wrong, whatever the hardware [^2]. Sorting doesn't change the work, it changes the branch into the easiest pattern there is.
 
-Sorting doesn't change the work. It changes the `if` from a coin flip into "no for a while, then yes for a while", which even a mood meter gets right almost every time.
-
-If you can't sort, sometimes you can get rid of the `if` instead:
+If you can't sort, you can sometimes remove the branch:
 
 ```c
-int keep = -(data[i] >= 128);   // all 1 bits if true, all 0 bits if false
-sum += data[i] & keep;          // adds data[i], or adds 0
+int mask = -(data[i] >= 128);   // all 1 bits if true, all 0 bits if false
+sum += data[i] & mask;          // adds data[i] or 0
 ```
 
-Now there's nothing to guess. The CPU always does the same thing. It's not always faster though, so measure it [^2].
+There's no branch left to predict. x86 also has a **conditional move** instruction for this kind of thing. It isn't always a win, since it can add dependencies and latency, so measure it [^2].
 
-So your CPU spends a lot of effort guessing the future, and most of the time it's right. When your code is slow for no clear reason, look for an `if` on data that looks like noise. That's the one it can't guess.
+## Final Thoughts
 
-[^1]: Stack Overflow, [Why is processing a sorted array faster than processing an unsorted array?](https://stackoverflow.com/questions/11227809)
-[^2]: Agner Fog, [The microarchitecture of Intel, AMD and VIA CPUs](https://www.agner.org/optimize/microarchitecture.pdf). How the CPU runs ahead on a guess and the counter, pattern and random-branch details in section 3.1; the 15 to 18 (Zen 4) and 15 to 25 (Zen 5) tick costs in 3.13; replacing branches and its trade-off in 5.13.
-[^3]: Scott McFarling, [Combining Branch Predictors](https://shiftleft.com/mirrors/www.hpl.hp.com/techreports/Compaq-DEC/WRL-TN-36.pdf), DEC WRL Technical Note TN-36, 1993. The 93.5% for the simple counter in section 3, the 98.1% for the combined design in the abstract.
+A few limits worth knowing:
+
+1. Data-dependent branches on random data can't be predicted. Each miss costs roughly the depth of the pipeline.
+2. The tables are finite. With too many branches, they share counters and accuracy drops [^3].
+3. Speculative execution leaves traces. **Spectre** showed that an attacker can train the predictor so the CPU speculatively runs code it never should, and leak data through a side channel [^4].
+
+When code is slow for no visible reason, look for a branch on data that looks like noise.
+
+[^1]: [Why is processing a sorted array faster than processing an unsorted array?](https://stackoverflow.com/questions/11227809), Stack Overflow.
+[^2]: [The microarchitecture of Intel, AMD and VIA CPUs](https://www.agner.org/optimize/microarchitecture.pdf), sections 3.1, 3.13 and 5.13.
+[^3]: [Combining Branch Predictors](https://shiftleft.com/mirrors/www.hpl.hp.com/techreports/Compaq-DEC/WRL-TN-36.pdf), DEC WRL TN-36, 1993.
+[^4]: [Spectre Attacks: Exploiting Speculative Execution](https://spectreattack.com/spectre.pdf), IEEE S&P 2019.

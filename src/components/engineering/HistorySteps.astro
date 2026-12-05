@@ -1,0 +1,91 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="history-steps">
+  <span class="w-label">an alternating branch: T N T N … · 2 bits of history pick 1 of 4 counters</span>
+  <div class="cs-tape" data-out="tape"></div>
+  <div class="hs-grid">
+    <div class="hs-hist"><span class="hs-cap">history (last 2)</span><b data-out="hist"></b></div>
+    <div class="hs-table" data-out="table"></div>
+  </div>
+  <div class="cs-head"><span>single 2-bit counter</span><span class="cs-score" data-out="single"></span></div>
+  <div class="cs-head"><span>history + counters</span><span class="cs-score" data-out="score"></span></div>
+  <div class="ps-nav">
+    <button class="w-btn ghost" data-act="back">Back</button>
+    <span class="ps-cyc" data-out="pos"></span>
+    <button class="w-btn" data-act="next">Next branch</button>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .cs-tape { display: flex; gap: 4px; flex-wrap: wrap; }
+  .w .cs-o { width: 1.8rem; height: 1.8rem; display: grid; place-items: center; border-radius: 0.3rem; border: 1px solid var(--rule); font: 700 0.78rem var(--font-mono); color: var(--color-dim); }
+  .w .cs-o.done { color: var(--color-fg); }
+  .w .cs-o.now { border-color: var(--fwd); box-shadow: 0 0 0 1px var(--fwd); color: var(--color-fg); }
+  .w .hs-grid { display: grid; grid-template-columns: 6.5rem 1fr; gap: 0.6rem; align-items: stretch; }
+  .w .hs-hist { border: 1px solid var(--grad); background: var(--grad-soft); border-radius: 0.4rem; display: grid; place-items: center; padding: 0.4rem; text-align: center; }
+  .w .hs-hist b { font: 700 1.2rem var(--font-mono); letter-spacing: 0.2em; }
+  .w .hs-cap { font: 0.68rem var(--font-mono); color: var(--color-dim); }
+  .w .hs-table { display: grid; gap: 3px; }
+  .w .hs-r { display: grid; grid-template-columns: 2.6rem 1fr; gap: 0.4rem; align-items: center; font: 0.72rem var(--font-mono); border: 1px solid var(--rule); border-radius: 0.3rem; padding: 0.25rem 0.4rem; }
+  .w .hs-r.on { border-color: var(--fwd); box-shadow: 0 0 0 1px var(--fwd); }
+  .w .hs-r.on.good { border-color: var(--ok); box-shadow: 0 0 0 1px var(--ok); }
+  .w .hs-r.on.bad { border-color: #ff5c5c; box-shadow: 0 0 0 1px #ff5c5c; }
+  .w .hs-r span:first-child { font-weight: 700; letter-spacing: 0.15em; }
+  .w .hs-r span:last-child { color: var(--color-dim); }
+  .w .cs-head { font: 0.8rem var(--font-mono); display: flex; justify-content: space-between; gap: 0.5rem; }
+  .w .cs-score { color: var(--color-dim); }
+  .w .ps-nav { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+  .w .ps-cyc { font: 0.8rem var(--font-mono); color: var(--color-dim); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  const SEQ = [true, false, true, false, true, false, true, false];
+  const NAMES = ["strongly not taken", "weakly not taken", "weakly taken", "strongly taken"];
+  const HIST = ["NN", "NT", "TN", "TT"];
+  const sat = (c: number, t: boolean) => Math.max(0, Math.min(3, c + (t ? 1 : -1)));
+  const tn = (t: boolean) => (t ? "taken" : "not taken");
+
+  type Snap = { h: number; pht: number[]; single: number; ok: number; okS: number };
+
+  mountAll("history-steps", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    const snaps: Snap[] = [{ h: 0, pht: [2, 2, 2, 2], single: 2, ok: 0, okS: 0 }];
+    for (const t of SEQ) {
+      const p = snaps[snaps.length - 1];
+      const pht = [...p.pht];
+      pht[p.h] = sat(pht[p.h], t);
+      snaps.push({ h: ((p.h << 1) | (t ? 1 : 0)) & 3, pht, single: sat(p.single, t), ok: p.ok + (p.pht[p.h] >= 2 === t ? 1 : 0), okS: p.okS + (p.single >= 2 === t ? 1 : 0) });
+    }
+    let i = 0;
+
+    const render = () => {
+      const s = snaps[i], showing = i < SEQ.length, t = SEQ[i];
+      const pred = s.pht[s.h] >= 2, ok = showing && pred === t;
+      out("tape").innerHTML = SEQ.map((o, k) => `<span class="cs-o${k < i ? " done" : ""}${k === i ? " now" : ""}">${k <= i ? (o ? "T" : "N") : "?"}</span>`).join("");
+      out("hist").textContent = HIST[s.h];
+      out("table").innerHTML = HIST.map((h, k) => `<div class="hs-r${showing && k === s.h ? " on" + (ok ? " good" : " bad") : ""}"><span>${h}</span><span>${NAMES[s.pht[k]]}</span></div>`).join("");
+      out("score").textContent = `${s.ok} right / ${i}`;
+      out("single").textContent = `${s.okS} right / ${i}`;
+      out("pos").textContent = `branch ${Math.min(i + 1, SEQ.length)} / ${SEQ.length}`;
+      if (!showing) {
+        out("msg").innerHTML = `Done. History + counters: ${s.ok} of ${SEQ.length}, and every guess right after the warm-up. The single counter: ${s.okS} of ${SEQ.length}, it just bounces between weakly taken and weakly not taken.`;
+      } else {
+        const nxt = snaps[i + 1];
+        out("msg").innerHTML =
+          `The last two outcomes were <b>${HIST[s.h]}</b>, so the CPU looks at counter <b>${HIST[s.h]}</b>. It says ${NAMES[s.pht[s.h]]}, so it predicts ${tn(pred)}. The branch is <b>${tn(t)}</b>: ${ok ? "right" : "<b>wrong</b>"}. ` +
+          `Counter ${HIST[s.h]} moves to "${NAMES[nxt.pht[s.h]]}", and the history becomes ${HIST[nxt.h]}.`;
+      }
+      $<HTMLButtonElement>(root, `[data-act="back"]`).disabled = i === 0;
+      $<HTMLButtonElement>(root, `[data-act="next"]`).disabled = i === SEQ.length;
+    };
+
+    $(root, `[data-act="back"]`).addEventListener("click", () => { i = Math.max(0, i - 1); render(); });
+    $(root, `[data-act="next"]`).addEventListener("click", () => { i = Math.min(SEQ.length, i + 1); render(); });
+    render();
+  });
+</script>

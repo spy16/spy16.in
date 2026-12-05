@@ -1,0 +1,105 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="pipeline-steps">
+  <span class="w-label">a 5-stage pipeline · one snapshot per clock cycle</span>
+  <div class="w-btns">
+    <button class="w-btn" data-case="right" aria-pressed="true">x = 200: guess right</button>
+    <button class="w-btn" data-case="wrong" aria-pressed="false">x = 50: guess wrong</button>
+  </div>
+  <pre class="ps-code"><span data-line="0">load  x</span>
+<span data-line="1">cmp   x, 128</span>
+<span data-line="2">jl    skip   ; jump if x &lt; 128</span>
+<span data-line="3">add   sum, x</span>
+<span data-line="4">skip: inc i</span></pre>
+  <div class="ps-stages" data-out="stages"></div>
+  <div class="ps-flushed" data-out="flushed"></div>
+  <div class="ps-nav">
+    <button class="w-btn ghost" data-act="back">Back</button>
+    <span class="ps-cyc" data-out="cyc"></span>
+    <button class="w-btn" data-act="next">Next cycle</button>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .ps-code { margin: 0; font: 0.78rem/1.6 var(--font-mono); background: transparent; padding: 0; white-space: pre-wrap; }
+  .w .ps-code span { display: inline-block; padding: 0 0.3rem; border-radius: 0.25rem; }
+  .w .ps-code span.br { background: var(--grad-soft); }
+  .w .ps-stages { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; }
+  .w .ps-st { display: grid; gap: 3px; text-align: center; font: 0.68rem var(--font-mono); color: var(--color-dim); }
+  .w .ps-box { min-height: 2.6rem; border: 1px solid var(--rule); border-radius: 0.35rem; display: grid; place-items: center; padding: 0.15rem; font-size: 0.72rem; color: var(--color-fg); line-height: 1.2; }
+  .w .ps-box.ins { background: var(--fwd-soft); border-color: var(--fwd); }
+  .w .ps-box.guess { background: var(--fwd-soft); border: 1px dashed var(--fwd); }
+  .w .ps-box.branch { background: var(--grad-soft); border-color: var(--grad); }
+  .w .ps-box.bubble { border-style: dashed; color: var(--color-dim); }
+  .w .ps-flushed { font: 0.75rem var(--font-mono); color: #ff8a8a; min-height: 1.2em; }
+  .w .ps-nav { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+  .w .ps-cyc { font: 0.8rem var(--font-mono); color: var(--color-dim); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  const STAGES = ["fetch", "decode", "execute", "memory", "write back"];
+  type Cell = [label: string, kind: "" | "guess" | "branch" | "bubble"] | null;
+  type Step = { cells: Cell[]; flushed?: string; msg: string };
+
+  const L = (s: string): Cell => [s, ""];
+  const G = (s: string): Cell => [s, "guess"];
+  const B: Cell = ["jl skip", "branch"];
+  const E: Cell = ["empty", "bubble"];
+
+  const COMMON: Step[] = [
+    { cells: [L("load x"), null, null, null, null], msg: "Cycle 1: <code>load x</code> enters the pipeline. Every cycle, one new instruction is fetched and everything else moves one stage to the right." },
+    { cells: [L("cmp"), L("load x"), null, null, null], msg: "Cycle 2: <code>cmp</code> is fetched while <code>load</code> is decoded. Two instructions are now in flight." },
+    { cells: [B, L("cmp"), L("load x"), null, null], msg: "Cycle 3: the branch <code>jl skip</code> is fetched. Its answer (jump or not) depends on the <code>cmp</code>, which hasn't executed yet." },
+    { cells: [G("add sum"), B, L("cmp"), L("load x"), null], msg: "Cycle 4: the CPU has to fetch <b>something</b> now, but the branch won't be decided until it reaches execute. So it <b>predicts</b> \"not taken\" and fetches <code>add</code>. Dashed boxes are work done on a guess." },
+    { cells: [G("inc i"), G("add sum"), B, L("cmp"), L("load x")], msg: "Cycle 5: the branch is finally in execute. Two instructions behind it were fetched on the guess." },
+  ];
+
+  const CASES: Record<string, Step[]> = {
+    right: [
+      ...COMMON,
+      { cells: [L("next"), L("inc i"), L("add sum"), B, L("cmp")], msg: "Cycle 6: x = 200, so the branch is <b>not taken</b>. The guess was right. The guessed instructions simply become real work. <b>No cycle was lost.</b>" },
+      { cells: [L("next"), L("next"), L("inc i"), L("add sum"), B], msg: "Cycle 7: the pipeline stays full. One instruction finishes every cycle." },
+    ],
+    wrong: [
+      ...COMMON,
+      { cells: [L("inc i"), E, E, B, L("cmp")], flushed: "thrown away: add sum, inc i (fetched on the wrong guess)", msg: "Cycle 6: x = 50, so the branch <b>is taken</b>: it should jump to <code>skip</code>. The guess was wrong. Everything fetched after the branch is <b>flushed</b>, and fetching restarts at the right place." },
+      { cells: [L("next"), L("inc i"), E, E, B], msg: "Cycle 7: the two flushed slots travel down the pipeline as empty bubbles. <b>2 cycles lost.</b> Here the branch is decided in stage 3. In a real CPU it's decided much deeper, so a misprediction costs far more." },
+    ],
+  };
+
+  mountAll("pipeline-steps", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    let kase = "right", i = 0;
+
+    const render = () => {
+      const steps = CASES[kase], s = steps[i];
+      out("stages").innerHTML = STAGES.map((name, k) => {
+        const c = s.cells[k];
+        const cls = !c ? "" : c[1] === "" ? (c[0] === "jl skip" ? "branch" : "ins") : c[1];
+        return `<div class="ps-st"><div class="ps-box ${cls}">${c ? c[0] : ""}</div><span>${name}</span></div>`;
+      }).join("");
+      out("flushed").textContent = s.flushed ?? "";
+      out("cyc").textContent = `cycle ${i + 1} / ${steps.length}`;
+      out("msg").innerHTML = s.msg;
+      root.querySelectorAll("[data-line]").forEach((el) => el.classList.toggle("br", el.getAttribute("data-line") === "2"));
+      $<HTMLButtonElement>(root, `[data-act="back"]`).disabled = i === 0;
+      $<HTMLButtonElement>(root, `[data-act="next"]`).disabled = i === steps.length - 1;
+    };
+
+    root.querySelectorAll<HTMLButtonElement>("[data-case]").forEach((b) =>
+      b.addEventListener("click", () => {
+        kase = b.dataset.case!;
+        root.querySelectorAll("[data-case]").forEach((o) => o.setAttribute("aria-pressed", String(o === b)));
+        render();
+      }),
+    );
+    $(root, `[data-act="back"]`).addEventListener("click", () => { i = Math.max(0, i - 1); render(); });
+    $(root, `[data-act="next"]`).addEventListener("click", () => { i = Math.min(CASES[kase].length - 1, i + 1); render(); });
+    render();
+  });
+</script>

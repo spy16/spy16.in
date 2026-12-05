@@ -1,0 +1,92 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="counter-steps">
+  <span class="w-label">a loop branch: taken 3 times, then not taken on exit · the loop runs twice</span>
+  <div class="cs-tape" data-out="tape"></div>
+  <div class="cs-row">
+    <div class="cs-head"><span><b>1-bit</b>: same as last time</span><span class="cs-score" data-out="s1"></span></div>
+    <div class="cs-bits" data-out="one"></div>
+  </div>
+  <div class="cs-row">
+    <div class="cs-head"><span><b>2-bit counter</b></span><span class="cs-score" data-out="s2"></span></div>
+    <div class="cs-states" data-out="two"></div>
+  </div>
+  <div class="ps-nav">
+    <button class="w-btn ghost" data-act="back">Back</button>
+    <span class="ps-cyc" data-out="pos"></span>
+    <button class="w-btn" data-act="next">Next branch</button>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .cs-tape { display: flex; gap: 4px; flex-wrap: wrap; }
+  .w .cs-o { width: 2rem; height: 2rem; display: grid; place-items: center; border-radius: 0.3rem; border: 1px solid var(--rule); font: 700 0.8rem var(--font-mono); color: var(--color-dim); }
+  .w .cs-o.done { color: var(--color-fg); }
+  .w .cs-o.now { border-color: var(--fwd); box-shadow: 0 0 0 1px var(--fwd); color: var(--color-fg); }
+  .w .cs-row { display: grid; gap: 0.35rem; }
+  .w .cs-head { font: 0.8rem var(--font-mono); display: flex; justify-content: space-between; gap: 0.5rem; }
+  .w .cs-score { color: var(--color-dim); }
+  .w .cs-bits, .w .cs-states { display: grid; gap: 4px; }
+  .w .cs-bits { grid-template-columns: repeat(2, 1fr); }
+  .w .cs-states { grid-template-columns: repeat(4, 1fr); }
+  .w .cs-s { border: 1px solid var(--rule); border-radius: 0.35rem; padding: 0.35rem 0.2rem; text-align: center; font: 0.7rem/1.3 var(--font-mono); color: var(--color-dim); }
+  .w .cs-s b { display: block; color: var(--color-fg); font-size: 0.75rem; }
+  .w .cs-s.on { border-color: var(--fwd); box-shadow: 0 0 0 1px var(--fwd); background: var(--fwd-soft); }
+  .w .cs-s.on.bad { border-color: #ff5c5c; box-shadow: 0 0 0 1px #ff5c5c; background: rgb(255 92 92 / 0.12); }
+  .w .cs-s.on.good { border-color: var(--ok); box-shadow: 0 0 0 1px var(--ok); background: rgb(111 211 154 / 0.15); }
+  .w .ps-nav { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+  .w .ps-cyc { font: 0.8rem var(--font-mono); color: var(--color-dim); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  const SEQ = [true, true, true, false, true, true, true, false];
+  const TWO = [["strongly", "not taken"], ["weakly", "not taken"], ["weakly", "taken"], ["strongly", "taken"]];
+  const tn = (t: boolean) => (t ? "taken" : "not taken");
+
+  type Snap = { one: boolean; two: number; ok1: number; ok2: number };
+
+  mountAll("counter-steps", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    const snaps: Snap[] = [{ one: true, two: 3, ok1: 0, ok2: 0 }];
+    for (const t of SEQ) {
+      const p = snaps[snaps.length - 1];
+      snaps.push({ one: t, two: Math.max(0, Math.min(3, p.two + (t ? 1 : -1))), ok1: p.ok1 + (p.one === t ? 1 : 0), ok2: p.ok2 + (p.two >= 2 === t ? 1 : 0) });
+    }
+    let i = 0;
+
+    const render = () => {
+      const before = snaps[i];
+      const showing = i < SEQ.length;
+      const t = SEQ[i];
+      out("tape").innerHTML = SEQ.map((o, k) => `<span class="cs-o${k < i ? " done" : ""}${k === i ? " now" : ""}">${k <= i ? (o ? "T" : "N") : "?"}</span>`).join("");
+      const ok1 = showing && before.one === t, ok2 = showing && before.two >= 2 === t;
+      const mark = (ok: boolean) => (showing ? (ok ? " good" : " bad") : "");
+      out("one").innerHTML = [false, true].map((v) => `<div class="cs-s${before.one === v ? " on" + mark(ok1) : ""}"><b>${tn(v)}</b>last time</div>`).join("");
+      out("two").innerHTML = TWO.map(([a, b], k) => `<div class="cs-s${before.two === k ? " on" + mark(ok2) : ""}">${a}<b>${b}</b></div>`).join("");
+      out("s1").textContent = `${before.ok1} right / ${i}`;
+      out("s2").textContent = `${before.ok2} right / ${i}`;
+      out("pos").textContent = `branch ${Math.min(i + 1, SEQ.length)} / ${SEQ.length}`;
+      if (!showing) {
+        out("msg").innerHTML = `Done. The 1-bit predictor got ${before.ok1} of ${SEQ.length} right, the 2-bit counter ${before.ok2}. The counter misses only the loop exit. The 1-bit one also misses the first branch of the next run.`;
+      } else {
+        const p1 = tn(before.one), p2 = tn(before.two >= 2);
+        const next2 = TWO[snaps[i + 1].two].join(" ");
+        out("msg").innerHTML =
+          `Branch ${i + 1} is <b>${tn(t)}</b>. 1-bit predicted ${p1}: ${ok1 ? "right" : "<b>wrong</b>"}. 2-bit predicted ${p2}: ${ok2 ? "right" : "<b>wrong</b>"}, and moves to "${next2}".` +
+          (i === 3 ? " One surprise only moves the counter one step, so it still predicts taken." : "") +
+          (i === 4 ? " The 1-bit predictor flipped to not taken after the exit, so it misses again here." : "");
+      }
+      $<HTMLButtonElement>(root, `[data-act="back"]`).disabled = i === 0;
+      $<HTMLButtonElement>(root, `[data-act="next"]`).disabled = i === SEQ.length;
+    };
+
+    $(root, `[data-act="back"]`).addEventListener("click", () => { i = Math.max(0, i - 1); render(); });
+    $(root, `[data-act="next"]`).addEventListener("click", () => { i = Math.min(SEQ.length, i + 1); render(); });
+    render();
+  });
+</script>
