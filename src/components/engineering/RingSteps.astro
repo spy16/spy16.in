@@ -1,0 +1,67 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="ring-steps">
+  <span class="w-label">a toy hash space of 0 to 99, wrapped into a ring</span>
+  <svg class="hr-svg" viewBox="0 0 320 300" data-out="svg" role="img" aria-label="hash ring"></svg>
+  <div class="hr-own" data-out="own"></div>
+  <div class="ps-nav">
+    <button class="w-btn ghost" data-act="back">Back</button>
+    <span class="ps-cyc" data-out="pos"></span>
+    <button class="w-btn" data-act="next">Next step</button>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .hr-svg { width: 100%; max-width: 360px; height: auto; display: block; margin: 0 auto; }
+  .w .hr-tick { font: 10px var(--font-mono); fill: #8b93b8; text-anchor: middle; }
+  .w .hr-s { font: 700 11px var(--font-mono); fill: #0b0e1c; text-anchor: middle; }
+  .w .hr-k { font: 10px var(--font-mono); fill: #e8ecff; text-anchor: middle; }
+  .w .hr-own { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; font: 0.72rem var(--font-mono); }
+  .w .hr-own span { border: 1px solid var(--rule); border-radius: 0.3rem; padding: 0.2rem 0.3rem; text-align: center; }
+  .w .hr-own span.mv { border-color: #f2f4ff; }
+  .w .ps-nav { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+  .w .ps-cyc { font: 0.8rem var(--font-mono); color: var(--color-dim); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+  import { COLORS, drawRing, owner, type Key, type Point } from "./hashRing";
+
+  const A = { server: "A", pos: 12 }, B = { server: "B", pos: 45 }, C = { server: "C", pos: 78 }, D = { server: "D", pos: 62 };
+  const KEYS: Key[] = [5, 20, 33, 50, 58, 70, 85, 95].map((pos, i) => ({ name: `k${i + 1}`, pos }));
+  const mod = (n: number) => KEYS.map((k) => k.pos % n);
+  const modMoved = mod(3).filter((s, i) => s !== mod(4)[i]).length;
+
+  type Step = { points: Point[]; keys: boolean; prev?: Point[]; ghost?: Point[]; msg: string };
+  const STEPS: Step[] = [
+    { points: [A, B, C], keys: false, msg: "Hash each <b>server</b> onto the ring: here A lands on 12, B on 45, C on 78. The hash space wraps around: after 99 comes 0." },
+    { points: [A, B, C], keys: true, msg: "Hash each <b>key</b> onto the ring too, then walk clockwise from it. The first server you meet owns the key. k4, k5 and k6 sit between 45 and 78, so they belong to C. k7 and k8 wrap past 99 and land on A." },
+    { points: [A, B, C, D], keys: true, prev: [A, B, C], msg: `Add server D. It hashes to 62, between B and C. Only the keys between 45 and 62 now meet D first: k4 and k5 move from C to D (circled). A and B don't change at all. With <code>hash % N</code>, going from 3 to 4 servers would have moved ${modMoved} of these 8 keys.` },
+    { points: [A, C, D], keys: true, prev: [A, B, C, D], ghost: [B], msg: "Now B dies. Its keys, k2 and k3, keep walking clockwise to the next server, D. Again, only the dead server's keys move. But notice: <b>all</b> of them went to a single neighbor." },
+  ];
+
+  mountAll("ring-steps", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    let i = 0;
+
+    const render = () => {
+      const s = STEPS[i];
+      const keys = s.keys ? KEYS.map((k) => ({ ...k, moved: !!s.prev && owner(s.prev, k.pos).server !== owner(s.points, k.pos).server })) : [];
+      out("svg").innerHTML = drawRing(s.points, keys, s.ghost);
+      out("own").innerHTML = keys
+        .map((k) => `<span class="${k.moved ? "mv" : ""}">${k.name}@${k.pos} → <b style="color:${COLORS[owner(s.points, k.pos).server]}">${owner(s.points, k.pos).server}</b></span>`)
+        .join("");
+      out("pos").textContent = `step ${i + 1} / ${STEPS.length}`;
+      out("msg").innerHTML = s.msg;
+      $<HTMLButtonElement>(root, `[data-act="back"]`).disabled = i === 0;
+      $<HTMLButtonElement>(root, `[data-act="next"]`).disabled = i === STEPS.length - 1;
+    };
+
+    $(root, `[data-act="back"]`).addEventListener("click", () => { i = Math.max(0, i - 1); render(); });
+    $(root, `[data-act="next"]`).addEventListener("click", () => { i = Math.min(STEPS.length - 1, i + 1); render(); });
+    render();
+  });
+</script>

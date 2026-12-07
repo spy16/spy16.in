@@ -1,0 +1,103 @@
+---
+title: "Consistent hashing: adding a server without moving every key"
+pubDate: 2026-12-07
+publish: true
+description: |
+  With hash(key) % N, adding one server moves most of your keys. Consistent hashing moves only the ones the new server should own.
+tags: [deep-tech, distributed_system, hashing]
+---
+
+import RingSteps from "../../../components/engineering/RingSteps.astro";
+import VnodeSteps from "../../../components/engineering/VnodeSteps.astro";
+
+You have a cache spread over 3 servers. To decide which server holds a key, you do the obvious thing:
+
+```go
+server := servers[hash(key)%len(servers)]
+```
+
+Every client computes the same answer, no coordination needed. Then traffic grows and you add a 4th server. Now `len(servers)` is 4, and almost every key maps to a different server than before. For a cache, a key on the wrong server is a miss. So adding capacity just turned most of your cache into misses at once, and all of that traffic goes to whatever sits behind the cache.
+
+## Why mod N moves almost everything
+
+Take hash values 0 to 11 and compare `h % 3` with `h % 4`:
+
+| h | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| h % 3 | 0 | 1 | 2 | 0 | 1 | 2 | 0 | 1 | 2 | 0 | 1 | 2 |
+| h % 4 | 0 | 1 | 2 | 3 | 0 | 1 | 2 | 3 | 0 | 1 | 2 | 3 |
+
+Only 0, 1 and 2 stay put. The pattern repeats every 12, so **3 out of 4 keys move**. In general, going from N to N + 1 servers keeps only 1/(N + 1) of the keys where they were.
+
+But the new server only needs 1/4 of the keys to take its fair share. That's the minimum that has to move. For example, growing from 10 shards to 12 only needs 1/6 of the data to move, while `h % 12` would rearrange nearly all of it [^3].
+
+A hash scheme that moves only that minimum when servers come and go is called **consistent hashing**. It was first proposed in 1997, for web caches [^1] [^3].
+
+## The ring
+
+Treat the hash space as a circle: the largest hash value wraps around to the smallest. Hash every server to a point on that circle. To find a key's server, hash the key onto the circle too, and walk clockwise until you hit a server [^2].
+
+So each server owns the arc between the previous server and itself. Step through it, including adding and losing a server:
+
+<RingSteps />
+
+When D joins, it only takes keys from the one server after it. When B leaves, only B's keys move, to the one server after it. Every other key stays where it was. That's the main point of the ring: a server joining or leaving only affects its immediate neighbors [^2].
+
+## Lumpy rings
+
+The last step also shows the two problems with this basic version [^2]:
+
+1. **Uneven arcs.** Server positions come from a hash, so they're effectively random. Three random points rarely split a circle into three equal arcs. One server can end up with several times the keys of another.
+2. **One neighbor takes all.** When a server dies, its entire arc goes to the next server clockwise. If that one was already the busiest, it gets hit hardest.
+
+A third one is that real servers aren't equal. A bigger machine should take more keys, and a single point per server can't express that [^2].
+
+## Virtual nodes
+
+The fix is to give every server **many** points on the ring instead of one. Each point is a **virtual node**: hash `"A#0"`, `"A#1"`, `"A#2"`, ..., and all of those points belong to server A [^2]. A server now owns many small arcs scattered around the ring.
+
+Step through the same 3 servers, first with 1 point each, then with 4:
+
+<VnodeSteps />
+
+Many small arcs average out better than one big one. And since a server's arcs are scattered, the next point clockwise after each one usually belongs to a different server. So when a server dies, its load spreads across the others, and when one joins, it takes a little from each [^2].
+
+Virtual nodes also handle unequal machines: give a bigger server more points [^2].
+
+How many points? More points means more even shares, but a bigger table. The original paper's experiments used 1000 points per server to get the spread in keys per server down to a standard deviation of 3.2% [^3].
+
+## Finding the owner
+
+In code, the ring is just a sorted array of points. To find a key's server, binary search for the first point above the key's hash, and wrap to the start if there is none:
+
+```go
+type Ring struct {
+    points []uint32          // sorted
+    owner  map[uint32]string // point -> server
+}
+
+func (r *Ring) Get(key string) string {
+    h := hash(key)
+    i := sort.Search(len(r.points), func(i int) bool { return r.points[i] > h })
+    if i == len(r.points) {
+        i = 0
+    }
+    return r.owner[r.points[i]]
+}
+```
+
+With S servers and V points each, a lookup is O(log(S × V)). Adding a server means inserting its V points and moving the keys in the arcs they took over.
+
+## Final Thoughts
+
+A few limits worth knowing:
+
+1. Even with virtual nodes, the split is only roughly even, and the table grows with every point you add [^3].
+2. If your servers are really numbered shards that only grow or shrink at the end, **jump consistent hash** needs no table at all, is about 5 lines of code and splits keys more evenly. The catch is that buckets must be numbered sequentially, so you can't remove one from the middle [^3].
+3. Hashing spreads **keys**, not **requests**. One very popular key still lands on one server, however many points you add.
+
+Moving 1/(N + 1) of the keys is the least you can do when adding a server. A sorted array and a binary search get you there.
+
+[^1]: [Consistent hashing and random trees: distributed caching protocols for relieving hot spots on the World Wide Web](https://doi.org/10.1145/258533.258660), STOC 1997.
+[^2]: [Dynamo: Amazon's Highly Available Key-value Store](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf), SOSP 2007, section 4.2.
+[^3]: [A Fast, Minimal Memory, Consistent Hash Algorithm](https://arxiv.org/abs/1406.2294), 2014.

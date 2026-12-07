@@ -1,0 +1,67 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="vnode-steps">
+  <span class="w-label">share of the ring each server owns · toy positions</span>
+  <svg class="hr-svg" viewBox="0 0 320 300" data-out="svg" role="img" aria-label="hash ring"></svg>
+  <div class="vn-bars" data-out="bars"></div>
+  <div class="ps-nav">
+    <button class="w-btn ghost" data-act="back">Back</button>
+    <span class="ps-cyc" data-out="pos"></span>
+    <button class="w-btn" data-act="next">Next step</button>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .hr-svg { width: 100%; max-width: 360px; height: auto; display: block; margin: 0 auto; }
+  .w .hr-tick { font: 10px var(--font-mono); fill: #8b93b8; text-anchor: middle; }
+  .w .hr-s { font: 700 11px var(--font-mono); fill: #0b0e1c; text-anchor: middle; }
+  .w .vn-bars { display: grid; gap: 4px; }
+  .w .vn-row { display: grid; grid-template-columns: 1.4rem 1fr 3rem; gap: 0.5rem; align-items: center; font: 0.78rem var(--font-mono); }
+  .w .vn-track { height: 0.7rem; border-radius: 0.35rem; background: var(--rule); overflow: hidden; }
+  .w .vn-fill { height: 100%; border-radius: 0.35rem; }
+  .w .vn-row span:last-child { text-align: right; color: var(--color-dim); }
+  .w .ps-nav { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+  .w .ps-cyc { font: 0.8rem var(--font-mono); color: var(--color-dim); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+  import { COLORS, drawRing, shares, type Point } from "./hashRing";
+
+  const P = (server: string, pos: number): Point => ({ server, pos });
+  const ONE = [P("A", 10), P("B", 25), P("C", 70)];
+  const MANY = [P("C", 0), P("A", 8), P("B", 17), P("C", 25), P("B", 33), P("A", 42), P("C", 50), P("A", 57), P("B", 65), P("A", 74), P("C", 83), P("B", 92)];
+  const noB = (ps: Point[]) => ps.filter((p) => p.server !== "B");
+
+  const fmt = (sh: Record<string, number>) => ["A", "B", "C"].filter((s) => sh[s]).map((s) => `${s} ${sh[s]}%`).join(", ");
+  const STEPS: { points: Point[]; ghost?: Point[]; msg: (sh: Record<string, number>) => string }[] = [
+    { points: ONE, msg: (sh) => `One point per server. Each server owns the arc that ends at its point. The points landed unevenly, so the shares are ${fmt(sh)}. C gets three times B's keys.` },
+    { points: noB(ONE), ghost: ONE.filter((p) => p.server === "B"), msg: (sh) => `B dies. Its whole arc goes to the next point clockwise, which is C. Now it's ${fmt(sh)}. If C was already the busiest server, it just got busier.` },
+    { points: MANY, msg: (sh) => `Now each server gets <b>4 points</b> (virtual nodes), spread around the ring. Each server owns 4 small arcs instead of one big one, and the shares come out at ${fmt(sh)}.` },
+    { points: noB(MANY), ghost: MANY.filter((p) => p.server === "B"), msg: (sh) => `B dies again. Each of its 4 arcs goes to whatever point comes next: two to A, two to C. The load splits: ${fmt(sh)}. A new server would likewise take a little from everyone.` },
+  ];
+
+  mountAll("vnode-steps", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    let i = 0;
+
+    const render = () => {
+      const s = STEPS[i], sh = shares(s.points);
+      out("svg").innerHTML = drawRing(s.points, [], s.ghost);
+      out("bars").innerHTML = ["A", "B", "C"]
+        .map((k) => `<div class="vn-row"><b style="color:${COLORS[k]}">${k}</b><div class="vn-track"><div class="vn-fill" style="width:${sh[k] ?? 0}%;background:${COLORS[k]}"></div></div><span>${sh[k] ? sh[k] + "%" : "dead"}</span></div>`)
+        .join("");
+      out("pos").textContent = `step ${i + 1} / ${STEPS.length}`;
+      out("msg").innerHTML = s.msg(sh);
+      $<HTMLButtonElement>(root, `[data-act="back"]`).disabled = i === 0;
+      $<HTMLButtonElement>(root, `[data-act="next"]`).disabled = i === STEPS.length - 1;
+    };
+
+    $(root, `[data-act="back"]`).addEventListener("click", () => { i = Math.max(0, i - 1); render(); });
+    $(root, `[data-act="next"]`).addEventListener("click", () => { i = Math.min(STEPS.length - 1, i + 1); render(); });
+    render();
+  });
+</script>
