@@ -1,0 +1,99 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="barrier-steps">
+  <span class="w-label">the program runs two lines while the collector is marking</span>
+  <div class="w-btns">
+    <button class="w-btn" data-case="none" aria-pressed="true">no write barrier</button>
+    <button class="w-btn" data-case="barrier" aria-pressed="false">with write barrier</button>
+  </div>
+  <pre class="ps-code"><span data-line="0">a.next = b.next   // A points to C too</span>
+<span data-line="1">b.next = nil      // B lets go of C</span></pre>
+  <svg class="gc-svg" viewBox="0 0 330 190" data-out="svg" role="img" aria-label="object graph"></svg>
+  <div class="ps-nav">
+    <button class="w-btn ghost" data-act="back">Back</button>
+    <span class="ps-cyc" data-out="pos"></span>
+    <button class="w-btn" data-act="next">Next step</button>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .gc-svg { width: 100%; height: auto; display: block; }
+  .w .gc-e { fill: none; stroke: #8b93b8; stroke-width: 1.4; }
+  .w .gc-e.hot { stroke: #ffb45c; stroke-width: 2.2; }
+  .w .gc-root { fill: rgb(255 180 92 / 0.13); stroke: #ffb45c; }
+  .w .gc-rt { font: 11px var(--font-mono); fill: #e8ecff; text-anchor: middle; }
+  .w .gc-t { font: 700 13px var(--font-mono); text-anchor: middle; }
+  .w .ps-code { margin: 0; font: 0.76rem/1.6 var(--font-mono); background: transparent; padding: 0; white-space: pre-wrap; }
+  .w .ps-code span { display: inline-block; padding: 0 0.3rem; border-radius: 0.25rem; }
+  .w .ps-code span.br { background: var(--grad-soft); }
+  .w .ps-nav { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+  .w .ps-cyc { font: 0.8rem var(--font-mono); color: var(--color-dim); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+  import { drawGraph, type Color, type Node } from "./gcGraph";
+
+  const NODES: Node[] = [
+    { id: "stack", x: 40, y: 50, root: true },
+    { id: "A", x: 135, y: 50 },
+    { id: "B", x: 135, y: 150 },
+    { id: "C", x: 260, y: 100 },
+  ];
+  const E0: [string, string][] = [["stack", "A"], ["A", "B"], ["B", "C"]];
+  const E1: [string, string][] = [...E0, ["A", "C"]];
+  const E2: [string, string][] = [["stack", "A"], ["A", "B"], ["A", "C"]];
+
+  type Step = { line?: number; edges: [string, string][]; colors: Record<string, Color>; focus?: string[]; hot?: [string, string][]; msg: string };
+  const START: Step = {
+    edges: E0,
+    colors: { A: "black", B: "grey", C: "white" },
+    msg: "Marking is halfway through. A has been scanned (<b>black</b>). B is <b>grey</b>, waiting to be scanned. C is <b>white</b>, but B points to it, so it will be reached when B is scanned.",
+  };
+
+  const CASES: Record<string, Step[]> = {
+    none: [
+      START,
+      { line: 0, edges: E1, colors: { A: "black", B: "grey", C: "white" }, hot: [["A", "C"]], msg: "The program copies B's pointer into A. A is black, so the collector won't look at A again. <b>A black object now points to a white one.</b> Still fine for now, B also points to C." },
+      { line: 1, edges: E2, colors: { A: "black", B: "grey", C: "white" }, msg: "The program clears B's pointer. Now the only pointer to C lives in A, which was already scanned. <b>The collector has no way to find C.</b>" },
+      { edges: E2, colors: { A: "black", B: "black", C: "white" }, focus: ["B"], msg: "The collector scans B. It has no pointers now. B turns black. No grey objects left, so marking is done, and C is still white." },
+      { edges: E2, colors: { A: "black", B: "black", C: "freed" }, msg: "Sweep frees C, because it's white. But <code>a.next</code> still points to it. The program is now using freed memory, and the next allocation may overwrite it. <b>A live object was collected.</b>" },
+    ],
+    barrier: [
+      START,
+      { line: 0, edges: E1, colors: { A: "black", B: "grey", C: "grey" }, hot: [["A", "C"]], msg: "The program copies B's pointer into A. Go runs a small <b>write barrier</b> before this store: the object being stored, C, is white, so the barrier shades it grey first. No black object points to a white one." },
+      { line: 1, edges: E2, colors: { A: "black", B: "grey", C: "grey" }, msg: "The program clears B's pointer. It doesn't matter: C is already grey, so it's on the collector's list to scan." },
+      { edges: E2, colors: { A: "black", B: "black", C: "grey" }, focus: ["B"], msg: "The collector scans B. No pointers, B turns black. C is still grey, so marking isn't done yet." },
+      { edges: E2, colors: { A: "black", B: "black", C: "black" }, focus: ["C"], msg: "The collector scans C. Black. No grey left, marking is done, and <b>every reachable object is black</b>. Sweep frees nothing here." },
+    ],
+  };
+
+  mountAll("barrier-steps", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    let kase = "none", i = 0;
+
+    const render = () => {
+      const steps = CASES[kase], s = steps[i];
+      out("svg").innerHTML = drawGraph(NODES, s.edges, s.colors, s.focus, s.hot);
+      root.querySelectorAll("[data-line]").forEach((el) => el.classList.toggle("br", Number(el.getAttribute("data-line")) === s.line));
+      out("pos").textContent = `step ${i + 1} / ${steps.length}`;
+      out("msg").innerHTML = s.msg;
+      $<HTMLButtonElement>(root, `[data-act="back"]`).disabled = i === 0;
+      $<HTMLButtonElement>(root, `[data-act="next"]`).disabled = i === steps.length - 1;
+    };
+
+    root.querySelectorAll<HTMLButtonElement>("[data-case]").forEach((b) =>
+      b.addEventListener("click", () => {
+        kase = b.dataset.case!;
+        root.querySelectorAll("[data-case]").forEach((o) => o.setAttribute("aria-pressed", String(o === b)));
+        render();
+      }),
+    );
+    $(root, `[data-act="back"]`).addEventListener("click", () => { i = Math.max(0, i - 1); render(); });
+    $(root, `[data-act="next"]`).addEventListener("click", () => { i = Math.min(CASES[kase].length - 1, i + 1); render(); });
+    render();
+  });
+</script>

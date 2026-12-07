@@ -1,0 +1,108 @@
+---
+title: "Tri-color marking: how Go collects garbage while your code runs"
+pubDate: 2026-12-07
+publish: true
+description: |
+  Go frees the memory you stop using while your goroutines keep running and rewriting pointers. This post walks through the algorithm that makes that safe.
+tags: [deep-tech, go, gc, runtime]
+---
+
+import TriColorSteps from "../../../components/engineering/TriColorSteps.astro";
+import BarrierSteps from "../../../components/engineering/BarrierSteps.astro";
+
+In Go, you allocate with `&T{}` or `make` and never free anything. Something has to figure out which objects your program can no longer reach, and reuse their memory. Go's garbage collector does that while your goroutines keep running, and keep rewriting the very pointers it is following. Since Go 1.8, the moments where it does stop everything are usually under 100 microseconds [^1].
+
+How do you safely walk a graph that's changing under your feet?
+
+## Reachable means alive
+
+Your objects and the pointers between them form a graph. The collector starts from the **roots**: pointers the program definitely holds, e.g., local variables on goroutine stacks and global variables [^2]. Anything reachable from a root by following pointers is live. Everything else is garbage, since the program has no way to get to it anymore.
+
+Go's collector is a **mark-sweep** collector [^2]:
+
+1. **Mark**: walk the graph from the roots and mark every object you reach.
+2. **Sweep**: go over the heap and make every unmarked object's memory available again.
+
+Go never moves objects (its GC is **non-moving**), so sweeping really is just marking memory as free [^2].
+
+The simplest way to run this is to **stop the world**: pause every goroutine, mark, sweep, resume. Nothing changes while you look. But the pause grows with the heap. A big heap means a long walk, and the program sits frozen for all of it.
+
+## Three colors
+
+To mark while the program runs, the collector has to be able to stop halfway and pick up later. Tri-color marking makes that possible by putting every object in one of three sets [^3]:
+
+1. **White**: not reached yet. Every object starts here.
+2. **Grey**: reached, but its own pointers haven't been looked at yet. This is the to-do list.
+3. **Black**: reached, and all its pointers have been looked at.
+
+First, everything a root points to turns grey. Then repeat: take a grey object, turn every white object it points to grey, and turn it black. When nothing is grey anymore, every white object is unreachable [^3].
+
+Step through one cycle:
+
+<TriColorSteps />
+
+F and G point to each other and still get freed. All that counts is whether a root can reach you.
+
+The grey set is the collector's entire progress. It can stop after any step and continue later, which is what lets it do the marking in small pieces, alongside the program.
+
+## The program doesn't wait
+
+While the collector marks, your code keeps running. From the collector's point of view, all your code does is change pointers, so it's called the **mutator** [^3].
+
+That's a problem. The collector never looks at a black object again. If the program stores a pointer to a white object inside a black one, and then removes every other pointer to that white object, nothing grey leads to it anymore. It stays white, and gets freed while the program is still using it.
+
+So the collector has to keep one rule, the **tricolor invariant** [^4]:
+
+> No black object may contain a pointer to a white object.
+
+Here are two lines of code that break it. Step through them without and with the fix:
+
+<BarrierSteps />
+
+## Write barriers
+
+The fix is a **write barrier**: a small function that runs whenever the program changes a pointer in the heap [^3]. From Go 1.5 to 1.7, it was this [^3] [^4]:
+
+```
+writePointer(slot, ptr):
+    shade(ptr)     // white -> grey
+    *slot = ptr
+```
+
+Before any pointer is stored, its target is shaded grey. So nothing white can ever be stored into a black object. It only costs something on pointer **writes**. Pointer reads, which happen far more often, stay plain memory reads [^4].
+
+## The stack problem
+
+Go doesn't put write barriers on writes to goroutine stacks [^4]. That leaves a hole. A goroutine can copy the only pointer to a white object onto its own stack, after the collector has already scanned that stack, and then overwrite the heap copy. The stack is a root, but it was already scanned.
+
+Up to Go 1.7, the fix was to stop the world at the end of marking and **rescan** the stacks. That was the last pause with no upper bound [^4].
+
+Go 1.8 switched to a **hybrid write barrier** [^4]:
+
+```
+writePointer(slot, ptr):
+    shade(*slot)                 // the pointer being overwritten
+    if current stack is grey:
+        shade(ptr)               // the pointer being stored
+    *slot = ptr
+```
+
+The new part is `shade(*slot)`: the object **losing** a pointer gets shaded too. So if a goroutine moves the only pointer to an object from the heap onto its stack, the object is shaded the moment the heap copy is overwritten. Objects allocated during marking also start out black [^4].
+
+With both, a stack only needs to be scanned once and then stays black. No rescan at the end. The pauses dropped to usually under 100 microseconds, and often as low as 10 [^1].
+
+## Final Thoughts
+
+A few costs remain:
+
+1. The barrier adds work to heap pointer writes.
+2. An object that becomes garbage during marking may survive until the next cycle (**floating garbage**). The hybrid barrier keeps a bit more of it, since it holds on to almost anything that was reachable at any point during marking [^4].
+3. Since the GC never moves objects, it never compacts the heap [^2].
+
+The core of it is from 1978 [^5]: three colors and one rule. The hard part, for Go, was the stacks.
+
+[^1]: [Go 1.8 Release Notes](https://go.dev/doc/go1.8#gc), Garbage Collector.
+[^2]: [A Guide to the Go Garbage Collector](https://go.dev/doc/gc-guide).
+[^3]: [Go GC: Prioritizing low latency and simplicity](https://go.dev/blog/go15gc), The Go Blog, 2015.
+[^4]: [Proposal: Eliminate STW stack re-scanning](https://github.com/golang/proposal/blob/master/design/17503-eliminate-rescan.md), Go proposal 17503.
+[^5]: [On-the-fly garbage collection: an exercise in cooperation](https://doi.org/10.1145/359642.359655), Communications of the ACM, 1978.

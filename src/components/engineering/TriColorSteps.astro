@@ -1,0 +1,90 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="tricolor-steps">
+  <span class="w-label">one mark-sweep cycle · arrows are pointers</span>
+  <svg class="gc-svg" viewBox="0 0 330 210" data-out="svg" role="img" aria-label="object graph"></svg>
+  <div class="gc-legend">
+    <span><i style="background:#f2f4ff"></i>white: not reached</span>
+    <span><i style="background:#8b93b8"></i>grey: reached, not scanned</span>
+    <span><i style="background:#0b0e1c"></i>black: scanned</span>
+  </div>
+  <div class="gc-work">to scan (grey): <b data-out="work"></b></div>
+  <div class="ps-nav">
+    <button class="w-btn ghost" data-act="back">Back</button>
+    <span class="ps-cyc" data-out="pos"></span>
+    <button class="w-btn" data-act="next">Next step</button>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .gc-svg { width: 100%; height: auto; display: block; }
+  .w .gc-e { fill: none; stroke: #8b93b8; stroke-width: 1.4; }
+  .w .gc-e.hot { stroke: #ffb45c; stroke-width: 2.2; }
+  .w .gc-root { fill: rgb(255 180 92 / 0.13); stroke: #ffb45c; }
+  .w .gc-rt { font: 11px var(--font-mono); fill: #e8ecff; text-anchor: middle; }
+  .w .gc-t { font: 700 13px var(--font-mono); text-anchor: middle; }
+  .w .gc-legend { display: flex; flex-wrap: wrap; gap: 0.3rem 0.9rem; font: 0.7rem var(--font-mono); color: var(--color-dim); }
+  .w .gc-legend i { display: inline-block; width: 0.7rem; height: 0.7rem; border-radius: 50%; border: 1px solid #8b93b8; margin-right: 0.3rem; vertical-align: -1px; }
+  .w .gc-work { font: 0.8rem var(--font-mono); color: var(--color-dim); }
+  .w .gc-work b { color: var(--color-fg); }
+  .w .ps-nav { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+  .w .ps-cyc { font: 0.8rem var(--font-mono); color: var(--color-dim); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+  import { drawGraph, type Color, type Node } from "./gcGraph";
+
+  const NODES: Node[] = [
+    { id: "stack", x: 35, y: 40, root: true },
+    { id: "global", x: 35, y: 150, root: true },
+    { id: "A", x: 115, y: 40 },
+    { id: "B", x: 115, y: 150 },
+    { id: "C", x: 200, y: 25 },
+    { id: "D", x: 200, y: 100 },
+    { id: "E", x: 290, y: 100 },
+    { id: "F", x: 200, y: 182 },
+    { id: "G", x: 290, y: 182 },
+  ];
+  const EDGES: [string, string][] = [["stack", "A"], ["global", "B"], ["A", "C"], ["A", "D"], ["B", "D"], ["D", "E"], ["F", "G"], ["G", "F"]];
+
+  type Step = { set: Record<string, Color>; focus?: string[]; hot?: [string, string][]; work: string; msg: string };
+  const STEPS: Step[] = [
+    { set: {}, work: "nothing yet", msg: "A cycle starts. Every object is <b>white</b>: the collector hasn't reached any of them. The roots (a stack slot and a global) aren't heap objects, they're where the search starts." },
+    { set: { A: "grey", B: "grey" }, hot: [["stack", "A"], ["global", "B"]], work: "A, B", msg: "Scan the roots. A and B are pointed to by a root, so they turn <b>grey</b>: reached, but their own pointers haven't been looked at yet." },
+    { set: { A: "black", C: "grey", D: "grey" }, focus: ["A"], hot: [["A", "C"], ["A", "D"]], work: "B, C, D", msg: "Take a grey object, A, and scan it. It points to C and D, which are white, so they turn grey. A is done: <b>black</b>." },
+    { set: { B: "black" }, focus: ["B"], hot: [["B", "D"]], work: "C, D", msg: "Scan B. It points to D, which is already grey, so nothing new. B turns black." },
+    { set: { C: "black" }, focus: ["C"], work: "D", msg: "Scan C. It has no pointers. Black." },
+    { set: { D: "black", E: "grey" }, focus: ["D"], hot: [["D", "E"]], work: "E", msg: "Scan D. It points to E: grey. D turns black." },
+    { set: { E: "black" }, focus: ["E"], work: "empty", msg: "Scan E. No pointers. Black. There are no grey objects left, so <b>marking is done</b>. Anything still white was never reached from a root." },
+    { set: { F: "freed", G: "freed" }, work: "empty", msg: "<b>Sweep</b>: F and G are still white, so they're garbage and their memory is reused. They point to each other, but that doesn't matter. Nothing reachable points to them." },
+  ];
+
+  mountAll("tricolor-steps", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    const colors: Record<string, Color>[] = [];
+    STEPS.reduce<Record<string, Color>>((acc, s) => {
+      const next = { ...acc, ...s.set };
+      colors.push(next);
+      return next;
+    }, {});
+    let i = 0;
+
+    const render = () => {
+      const s = STEPS[i];
+      out("svg").innerHTML = drawGraph(NODES, EDGES, colors[i], s.focus, s.hot);
+      out("work").textContent = s.work;
+      out("pos").textContent = `step ${i + 1} / ${STEPS.length}`;
+      out("msg").innerHTML = s.msg;
+      $<HTMLButtonElement>(root, `[data-act="back"]`).disabled = i === 0;
+      $<HTMLButtonElement>(root, `[data-act="next"]`).disabled = i === STEPS.length - 1;
+    };
+
+    $(root, `[data-act="back"]`).addEventListener("click", () => { i = Math.max(0, i - 1); render(); });
+    $(root, `[data-act="next"]`).addEventListener("click", () => { i = Math.min(STEPS.length - 1, i + 1); render(); });
+    render();
+  });
+</script>
