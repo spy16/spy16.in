@@ -1,0 +1,102 @@
+---
+title: "MVCC in Postgres: how readers and writers never block each other"
+pubDate: 2026-12-08
+publish: true
+description: |
+  Postgres never overwrites a row in place. Every update writes a new version, and every query picks the versions its snapshot is allowed to see.
+tags: [deep-tech, databases, postgres]
+---
+
+import MvccSteps from "../../../components/engineering/MvccSteps.astro";
+
+Start a long report query on a Postgres table. While it runs, other sessions keep updating rows in that same table. The report doesn't wait for the updates, and the updates don't wait for the report. And the report still sees the table exactly as it was when it started, as if nothing changed underneath it.
+
+Postgres promises this: **reading never blocks writing and writing never blocks reading** [^1]. If there's only one copy of each row, that's impossible. A reader would either see half-done changes or have to wait for them. So Postgres keeps more than one copy. This is **multiversion concurrency control**, MVCC [^1].
+
+## Every update writes a new row
+
+In Postgres, an `UPDATE` doesn't change the row where it sits. It leaves the old **row version** in place and writes a new one. A `DELETE` doesn't remove anything either. It just marks the current version as deleted [^2] [^7].
+
+To tell versions apart, every row version carries a small header. Two fields in it matter here [^2] [^3]:
+
+1. **xmin**: the ID of the transaction that inserted this version.
+2. **xmax**: the ID of the transaction that deleted it, or 0 if nobody did.
+
+Every transaction that writes gets a **transaction ID** (XID), a number that keeps increasing [^4]. An update by transaction 101 is "delete the old version, insert a new one", both done by 101:
+
+| ctid | xmin | xmax | balance |
+| --- | --- | --- | --- |
+| (0,1) | 100 | **101** | 100 |
+| (0,2) | **101** | 0 | 50 |
+
+**ctid** is the version's physical location: page 0, item 1 [^2]. The old version also points to the new one, so Postgres can follow the chain from old to new [^3].
+
+You can look at these yourself. They're hidden system columns on every table [^2]:
+
+```sql
+SELECT ctid, xmin, xmax, * FROM accounts;
+```
+
+You'll only see the versions your query is allowed to see, though. Which ones those are is decided by a snapshot.
+
+## Snapshots
+
+When a query starts, Postgres takes a **snapshot**: a record of which transactions had finished at that moment. It has three parts [^4]:
+
+1. **xmin**: the lowest transaction ID still running. Everything below it is finished.
+2. **xmax**: one past the highest finished transaction ID. Everything from here up hadn't finished yet.
+3. **xip_list**: the transactions in between that were still in progress.
+
+Postgres prints it as `xmin:xmax:xip_list`. For example, `10:20:10,14,15` means 10, 14 and 15 were still running, and everything from 20 up hadn't finished [^4].
+
+A transaction's changes are visible to a snapshot only if it had **committed** before the snapshot was taken [^5]. Transactions still in progress, transactions that started later, and transactions that rolled back are all invisible.
+
+That gives a simple rule for a row version. It's visible if:
+
+1. the transaction in **xmin** is visible to the snapshot (the insert happened), and
+2. **xmax** is 0, or the transaction in it is **not** visible (the delete didn't happen, yet or ever).
+
+There's one exception: a transaction always sees its own earlier changes, even before it commits [^5].
+
+Step through one row with three sessions. R is a long report in repeatable read, W updates the row, and N is a query that comes along later:
+
+<MvccSteps />
+
+R and N look at the same two row versions at the same moment and get different answers. Each answer is correct for its snapshot.
+
+When the snapshot is taken depends on the **isolation level**. In **read committed**, the default, each statement takes a new snapshot, so two `SELECT`s in the same transaction can see different data. In **repeatable read**, the snapshot is taken once and the whole transaction uses it [^8]. That's why R kept seeing 100 after W committed.
+
+## VACUUM
+
+Old versions don't go away on their own. An updated or deleted version can't be removed while some transaction might still see it. Once none can, it's just dead space. **VACUUM** finds those dead versions and marks their space as free for new rows [^7].
+
+To decide what's dead, VACUUM looks at the oldest snapshot any open transaction still holds. A version deleted by a transaction at or after that point is "recently dead": some open transaction might still see it, so it stays [^6]. You saw that in the widget: (0,1) was dead to every new query, but VACUUM couldn't remove it until R finished.
+
+Standard VACUUM runs next to normal reads and writes. It doesn't give the space back to the operating system though, except for completely empty pages at the end of the table. It just makes it reusable. `VACUUM FULL` rewrites the whole table to shrink it, but it locks the table while it does [^7].
+
+## Transaction IDs run out
+
+XIDs are 32-bit, so they wrap around after about 4 billion transactions. Postgres compares them modulo 2³²: for any XID, the 2 billion before it count as the past and the 2 billion after it as the future [^7].
+
+Now picture a row inserted by XID 1000 that nobody touches for a long time. After 2 billion more transactions, 1000 suddenly counts as **the future**. The row turns invisible. The data is still on disk, but no query can see it [^7].
+
+So VACUUM also **freezes** old rows: it marks a version whose inserting transaction is far enough in the past as visible to everyone, whatever the current XID is. Every table has to be vacuumed at least once every 2 billion transactions for this to work [^7].
+
+## Final Thoughts
+
+MVCC moves the cost from locking to cleanup:
+
+1. Every update writes a whole new row version, even to change one column.
+2. Dead versions take up space until VACUUM gets to them. A table that's updated often keeps some dead space as its normal state [^7].
+3. A transaction left open for hours holds back cleanup: VACUUM can't remove anything its snapshot might still see [^6]. Long-open transactions are also on the docs' list of things to check when wraparound gets close [^7].
+
+When a Postgres table keeps growing while its row count stays flat, one of the first things to check is a transaction that never ended.
+
+[^1]: [Concurrency Control: Introduction](https://www.postgresql.org/docs/current/mvcc-intro.html), PostgreSQL docs.
+[^2]: [System Columns](https://www.postgresql.org/docs/current/ddl-system-columns.html), PostgreSQL docs.
+[^3]: [Database Page Layout](https://www.postgresql.org/docs/current/storage-page-layout.html), PostgreSQL docs, table of `HeapTupleHeaderData` fields.
+[^4]: [System Information Functions](https://www.postgresql.org/docs/current/functions-info.html), PostgreSQL docs, Snapshot Components.
+[^5]: [`SNAPSHOT_MVCC` in snapshot.h](https://github.com/postgres/postgres/blob/master/src/include/utils/snapshot.h), PostgreSQL source.
+[^6]: [`HeapTupleSatisfiesVacuum` in heapam_visibility.c](https://github.com/postgres/postgres/blob/master/src/backend/access/heap/heapam_visibility.c), PostgreSQL source.
+[^7]: [Routine Vacuuming](https://www.postgresql.org/docs/current/routine-vacuuming.html), PostgreSQL docs.
+[^8]: [Transaction Isolation](https://www.postgresql.org/docs/current/transaction-iso.html), PostgreSQL docs.

@@ -1,0 +1,112 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="mvcc-steps">
+  <span class="w-label">one row, three sessions · R = a long report, W = a writer, N = a new query</span>
+  <div class="mv-sql"><b data-out="who"></b><code data-out="sql"></code></div>
+  <div class="mv-table">
+    <div class="mv-row mv-head"><span>ctid</span><span>xmin</span><span>xmax</span><span>balance</span><span>seen by</span></div>
+    <div data-out="rows"></div>
+  </div>
+  <div class="mv-sess" data-out="sess"></div>
+  <div class="ps-nav">
+    <button class="w-btn ghost" data-act="back">Back</button>
+    <span class="ps-cyc" data-out="pos"></span>
+    <button class="w-btn" data-act="next">Next step</button>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .mv-sql { display: grid; grid-template-columns: 1.6rem 1fr; gap: 0.4rem; align-items: start; font: 0.76rem/1.5 var(--font-mono); background: var(--grad-soft); border-radius: 0.4rem; padding: 0.4rem 0.5rem; min-height: 2.6rem; }
+  .w .mv-sql b { color: var(--grad); }
+  .w .mv-sql code { background: none; padding: 0; white-space: pre-wrap; }
+  .w .mv-table { display: grid; gap: 3px; font: 0.76rem var(--font-mono); }
+  .w .mv-row { display: grid; grid-template-columns: 3rem 2.6rem 2.6rem 3.6rem 1fr; gap: 0.3rem; align-items: center; padding: 0.3rem 0.4rem; border: 1px solid var(--rule); border-radius: 0.3rem; }
+  .w .mv-head { border: none; color: var(--color-dim); font-size: 0.68rem; padding-bottom: 0; }
+  .w .mv-row.gone { opacity: 0.35; text-decoration: line-through; }
+  .w .mv-row .chg { color: var(--grad); font-weight: 700; }
+  .w .mv-tag { display: inline-block; padding: 0 0.3rem; margin-right: 0.2rem; border-radius: 0.25rem; background: var(--fwd-soft); color: var(--fwd); font-weight: 700; }
+  .w .mv-sess { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+  .w .mv-card { border: 1px solid var(--rule); border-radius: 0.35rem; padding: 0.3rem 0.35rem; font: 0.68rem/1.45 var(--font-mono); color: var(--color-dim); }
+  .w .mv-card b { color: var(--color-fg); font-size: 0.78rem; }
+  .w .mv-card.off { opacity: 0.4; }
+  .w .ps-nav { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+  .w .ps-cyc { font: 0.8rem var(--font-mono); color: var(--color-dim); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  type Version = { ctid: string; xmin: number; xmax: number; bal: number; gone?: boolean; chg?: string[] };
+  type Snap = { xmin: number; xmax: number; xip: number[] };
+  type Sess = { name: string; snap?: Snap; xid?: number; state: string };
+  type Step = { who: string; sql: string; versions: Version[]; committed: number[]; sess: Sess[]; msg: string };
+
+  const S0: Snap = { xmin: 101, xmax: 101, xip: [] };
+  const SN: Snap = { xmin: 102, xmax: 102, xip: [] };
+  const V1 = { ctid: "(0,1)", xmin: 100, xmax: 0, bal: 100 };
+  const V1d = { ...V1, xmax: 101 };
+  const V2 = { ctid: "(0,2)", xmin: 101, xmax: 0, bal: 50 };
+  const R = (state: string, on = true): Sess => ({ name: "R", snap: on ? S0 : undefined, state });
+  const W = (state: string, on = true): Sess => ({ name: "W", snap: on ? S0 : undefined, xid: on ? 101 : undefined, state });
+  const N = (state: string, on = true): Sess => ({ name: "N", snap: on ? SN : undefined, state });
+
+  const STEPS: Step[] = [
+    { who: "R", sql: "BEGIN ISOLATION LEVEL REPEATABLE READ;\nSELECT balance FROM accounts WHERE id = 1;", versions: [V1], committed: [100], sess: [R("open"), W("not started", false), N("not started", false)],
+      msg: "Transaction 100 inserted this row earlier and committed. R starts and takes a <b>snapshot</b>: <code>101:101:</code>. Everything below 101 is finished, nothing is in progress. Version (0,1) was inserted by 100, which is finished and committed, and nobody deleted it. R sees 100." },
+    { who: "W", sql: "BEGIN;\nUPDATE accounts SET balance = 50 WHERE id = 1;", versions: [{ ...V1d, chg: ["xmax"] }, { ...V2, chg: ["xmin", "xmax", "bal"] }], committed: [100], sess: [R("open"), W("open, XID 101"), N("not started", false)],
+      msg: "W gets transaction ID 101. The UPDATE doesn't touch the balance in (0,1). It sets (0,1)'s <b>xmax</b> to 101 (\"deleted by 101\") and writes a <b>new version</b> (0,2) with xmin 101. W sees its own change: 50." },
+    { who: "R", sql: "SELECT balance FROM accounts WHERE id = 1;", versions: [V1d, V2], committed: [100], sess: [R("open"), W("open, XID 101"), N("not started", false)],
+      msg: "R reads again, with the same snapshot. (0,1) has xmax 101, but 101 is ≥ the snapshot's xmax, so to R that delete hasn't happened. (0,2) has xmin 101, invisible for the same reason. R still sees 100. <b>Neither waited for the other.</b>" },
+    { who: "W", sql: "COMMIT;", versions: [V1d, V2], committed: [100, 101], sess: [R("open"), W("committed", false), N("not started", false)],
+      msg: "W commits. Nothing in the table changes: committing just records that 101 committed. R's snapshot still says 101 is in its future, so R keeps seeing 100. That's <b>repeatable read</b>." },
+    { who: "N", sql: "SELECT balance FROM accounts WHERE id = 1;", versions: [V1d, V2], committed: [100, 101], sess: [R("open"), W("committed", false), N("snapshot taken")],
+      msg: "A new query N takes a fresh snapshot: <code>102:102:</code>. To N, 101 is finished and committed. So (0,1) is deleted (its xmax is visible), and (0,2) is inserted (its xmin is visible). N sees 50. Two queries, the same moment, two answers, both correct for their snapshot." },
+    { who: "", sql: "VACUUM accounts;", versions: [V1d, V2], committed: [100, 101], sess: [R("open"), W("committed", false), N("done", false)],
+      msg: "VACUUM looks for dead versions to remove. (0,1) is dead to any new snapshot, but R is still open and its snapshot can still see (0,1). So VACUUM has to <b>keep it</b>." },
+    { who: "R", sql: "COMMIT;", versions: [V1d, V2], committed: [100, 101], sess: [R("committed", false), W("committed", false), N("done", false)],
+      msg: "R finally finishes. Now no open transaction has a snapshot older than 101." },
+    { who: "", sql: "VACUUM accounts;", versions: [{ ...V1d, gone: true }, V2], committed: [100, 101], sess: [R("committed", false), W("committed", false), N("done", false)],
+      msg: "VACUUM runs again. Nobody can see (0,1) anymore, so it's removed and its space can be reused for new rows. The row is back to a single version." },
+  ];
+
+  const visibleXid = (xid: number, s: Sess, committed: number[]) =>
+    xid === s.xid || (xid < s.snap!.xmax && !s.snap!.xip.includes(xid) && committed.includes(xid));
+  const sees = (v: Version, s: Sess, committed: number[]) =>
+    !!s.snap && !v.gone && visibleXid(v.xmin, s, committed) && !(v.xmax && visibleXid(v.xmax, s, committed));
+  const snapText = (s: Snap) => `${s.xmin}:${s.xmax}:${s.xip.join(",")}`;
+
+  mountAll("mvcc-steps", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    let i = 0;
+
+    const render = () => {
+      const s = STEPS[i];
+      out("who").textContent = s.who;
+      out("sql").textContent = s.sql;
+      const c = (v: Version, k: string, val: string) => `<span class="${v.chg?.includes(k) ? "chg" : ""}">${val}</span>`;
+      out("rows").innerHTML = s.versions
+        .map((v) => {
+          const by = s.sess.filter((x) => sees(v, x, s.committed)).map((x) => `<span class="mv-tag">${x.name}</span>`).join("");
+          return `<div class="mv-row${v.gone ? " gone" : ""}"><span>${v.ctid}</span>${c(v, "xmin", String(v.xmin))}${c(v, "xmax", String(v.xmax))}${c(v, "bal", String(v.bal))}<span>${v.gone ? "removed" : by || "no open session"}</span></div>`;
+        })
+        .join("");
+      out("sess").innerHTML = s.sess
+        .map((x) => {
+          const v = s.versions.find((v) => sees(v, x, s.committed));
+          return `<div class="mv-card${x.snap ? "" : " off"}"><b>${x.name}</b> ${x.state}<br>${x.snap ? `snapshot ${snapText(x.snap)}<br>sees ${v ? v.bal : "no row"}` : "no snapshot"}</div>`;
+        })
+        .join("");
+      out("pos").textContent = `step ${i + 1} / ${STEPS.length}`;
+      out("msg").innerHTML = s.msg;
+      $<HTMLButtonElement>(root, `[data-act="back"]`).disabled = i === 0;
+      $<HTMLButtonElement>(root, `[data-act="next"]`).disabled = i === STEPS.length - 1;
+    };
+
+    $(root, `[data-act="back"]`).addEventListener("click", () => { i = Math.max(0, i - 1); render(); });
+    $(root, `[data-act="next"]`).addEventListener("click", () => { i = Math.min(STEPS.length - 1, i + 1); render(); });
+    render();
+  });
+</script>
