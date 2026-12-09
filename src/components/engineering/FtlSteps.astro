@@ -1,0 +1,138 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="ftl-steps">
+  <span class="w-label">a toy SSD · 4 blocks of 4 pages · the host sees LBA 0 to 7</span>
+  <div class="ft-op"><b>host</b><code data-out="op"></code></div>
+  <div class="ft-flash" data-out="flash"></div>
+  <div class="ft-legend"><span class="ft-pg valid">n</span> valid <span class="ft-pg stale">n</span> stale <span class="ft-pg free"></span> erased</div>
+  <div class="ft-map" data-out="map"></div>
+  <div class="ft-count" data-out="count"></div>
+  <div class="ps-nav">
+    <button class="w-btn ghost" data-act="back">Back</button>
+    <span class="ps-cyc" data-out="pos"></span>
+    <button class="w-btn" data-act="next">Next step</button>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .ft-op { display: grid; grid-template-columns: 2.4rem 1fr; gap: 0.4rem; font: 0.76rem/1.5 var(--font-mono); background: var(--grad-soft); border-radius: 0.4rem; padding: 0.4rem 0.5rem; }
+  .w .ft-op b { color: var(--grad); }
+  .w .ft-op code { background: none; padding: 0; white-space: pre-wrap; }
+  .w .ft-flash { display: grid; gap: 4px; }
+  .w .ft-blk { display: grid; grid-template-columns: 2rem repeat(4, 1fr) 3.4rem; gap: 4px; align-items: center; font: 0.74rem var(--font-mono); }
+  .w .ft-blk > span:first-child { color: var(--color-dim); }
+  .w .ft-blk > span:last-child { color: var(--color-dim); font-size: 0.66rem; text-align: right; }
+  .w .ft-pg { display: inline-flex; align-items: center; justify-content: center; height: 1.9rem; border-radius: 0.3rem; border: 1px solid var(--rule); font: 700 0.8rem var(--font-mono); }
+  .w .ft-legend .ft-pg { height: 1.1rem; width: 1.4rem; font-size: 0.62rem; margin: 0 0.15rem 0 0.5rem; vertical-align: middle; }
+  .w .ft-pg.valid { background: var(--fwd-soft); color: var(--fwd); border-color: var(--fwd); }
+  .w .ft-pg.stale { background: var(--grad-soft); color: var(--grad); text-decoration: line-through; opacity: 0.75; }
+  .w .ft-pg.free { border-style: dashed; }
+  .w .ft-pg.hot { outline: 2px solid var(--color-fg); outline-offset: 1px; }
+  .w .ft-legend { font: 0.66rem var(--font-mono); color: var(--color-dim); }
+  .w .ft-map { display: grid; grid-template-columns: repeat(4, 1fr); gap: 3px; font: 0.68rem var(--font-mono); color: var(--color-dim); }
+  .w .ft-map span { border: 1px solid var(--rule); border-radius: 0.25rem; padding: 0.15rem 0.25rem; text-align: center; }
+  .w .ft-map span.hot { border-color: var(--color-fg); color: var(--color-fg); }
+  .w .ft-count { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; font: 0.68rem/1.35 var(--font-mono); color: var(--color-dim); text-align: center; }
+  .w .ft-count b { display: block; color: var(--color-fg); font-size: 0.9rem; }
+  .w .ps-nav { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+  .w .ps-cyc { font: 0.8rem var(--font-mono); color: var(--color-dim); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  const BLOCKS = 4, PAGES = 4, LBAS = 8;
+
+  type Page = { lba: number; st: "valid" | "stale" | "free" };
+  type Op = { kind: "write" | "trim" | "gc" | "none"; lbas?: number[]; op: string; msg: string };
+  type Snap = { pages: Page[][]; erases: number[]; map: (string | null)[]; host: number; flash: number; hot: Set<string>; hotMap: Set<number> };
+
+  const OPS: Op[] = [
+    { kind: "none", op: "(nothing yet)", msg: "Every page is <b>erased</b>. Pages are written one at a time, in order within a block. A page that's been written can't be written again until its <b>whole block</b> is erased. The host doesn't see any of this: it sees 8 logical block addresses (LBAs) it can read and overwrite." },
+    { kind: "write", lbas: [0, 1, 2, 3], op: "write LBA 0, 1, 2, 3", msg: "The FTL writes each LBA to the next erased page and records where it went in the <b>mapping table</b>. Block B0 is now full." },
+    { kind: "write", lbas: [1], op: "overwrite LBA 1", msg: "The host overwrites LBA 1. The page in B0 can't be rewritten without erasing all of B0, so the new data goes to the next erased page, in B1. The map now points LBA 1 at B1. The old copy in B0 is <b>stale</b>: still on the chip, but nothing points to it." },
+    { kind: "write", lbas: [4, 5, 6], op: "write LBA 4, 5, 6", msg: "New data fills up B1." },
+    { kind: "write", lbas: [0, 2, 4, 5], op: "overwrite LBA 0, 2, 4, 5", msg: "Four more overwrites. Each one goes to B2 and leaves a stale page behind. B0 is now 3 stale pages and 1 valid. Only <b>one erased block</b> is left. The FTL needs to get some space back." },
+    { kind: "gc", op: "(garbage collection)", msg: "<b>Garbage collection.</b> The FTL picks the block with the fewest valid pages, B0, copies its one valid page (LBA 3) into B3, and erases B0. That copy is a flash write the host never asked for. Host writes 12, flash writes 13." },
+    { kind: "none", op: "rm report.csv   (it was in LBA 1 and 6)", msg: "A file stored in LBA 1 and 6 gets deleted. The filesystem marks those LBAs free <b>in its own metadata</b>. The SSD isn't told anything. To the drive, LBA 1 and 6 are still valid data, and garbage collection would copy them around forever." },
+    { kind: "trim", lbas: [1, 6], op: "TRIM LBA 1, 6", msg: "With <b>TRIM</b>, the filesystem tells the SSD that LBA 1 and 6 no longer hold anything. The FTL drops them from the map and marks their pages stale. B1 now has no valid pages at all." },
+    { kind: "gc", op: "(garbage collection)", msg: "The next garbage collection picks B1. It has nothing valid, so the FTL erases it <b>without copying anything</b>. Without the TRIM, it would have had to copy LBA 1 and 6 first." },
+  ];
+
+  const loc = (b: number, p: number) => `B${b}.${p}`;
+
+  const simulate = (): Snap[] => {
+    const pages: Page[][] = Array.from({ length: BLOCKS }, () => Array.from({ length: PAGES }, () => ({ lba: -1, st: "free" as const })));
+    const erases = Array(BLOCKS).fill(0);
+    const map: (string | null)[] = Array(LBAS).fill(null);
+    let host = 0, flash = 0, active = 0, next = 0;
+    const out: Snap[] = [];
+
+    const program = (lba: number, hot: Set<string>) => {
+      if (next === PAGES) {
+        active = pages.findIndex((blk) => blk.every((pg) => pg.st === "free"));
+        next = 0;
+      }
+      const old = map[lba];
+      if (old) pages[+old[1]][+old[3]].st = "stale";
+      pages[active][next] = { lba, st: "valid" };
+      map[lba] = loc(active, next);
+      hot.add(loc(active, next));
+      next++;
+      flash++;
+    };
+
+    for (const o of OPS) {
+      const hot = new Set<string>(), hotMap = new Set<number>();
+      if (o.kind === "write") {
+        for (const l of o.lbas!) { program(l, hot); hotMap.add(l); host++; }
+      } else if (o.kind === "trim") {
+        for (const l of o.lbas!) {
+          const m = map[l]!;
+          pages[+m[1]][+m[3]].st = "stale";
+          hot.add(m);
+          map[l] = null;
+          hotMap.add(l);
+        }
+      } else if (o.kind === "gc") {
+        const full = pages.map((blk, b) => ({ b, valid: blk.filter((pg) => pg.st === "valid").length })).filter(({ b }) => pages[b].every((pg) => pg.st !== "free") && !(b === active && next < PAGES));
+        const victim = full.sort((x, y) => x.valid - y.valid)[0].b;
+        for (const pg of pages[victim]) if (pg.st === "valid") { program(pg.lba, hot); hotMap.add(pg.lba); }
+        pages[victim] = Array.from({ length: PAGES }, () => ({ lba: -1, st: "free" as const }));
+        erases[victim]++;
+        for (let p = 0; p < PAGES; p++) hot.add(loc(victim, p));
+      }
+      out.push({ pages: pages.map((blk) => blk.map((pg) => ({ ...pg }))), erases: [...erases], map: [...map], host, flash, hot, hotMap });
+    }
+    return out;
+  };
+
+  const SNAPS = simulate();
+
+  mountAll("ftl-steps", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    let i = 0;
+
+    const render = () => {
+      const s = SNAPS[i], o = OPS[i];
+      out("op").textContent = o.op;
+      out("flash").innerHTML = s.pages
+        .map((blk, b) => `<div class="ft-blk"><span>B${b}</span>${blk.map((pg, p) => `<span class="ft-pg ${pg.st}${s.hot.has(loc(b, p)) ? " hot" : ""}">${pg.st === "free" ? "" : pg.lba}</span>`).join("")}<span>erased ${s.erases[b]}×</span></div>`)
+        .join("");
+      out("map").innerHTML = s.map.map((m, l) => `<span class="${s.hotMap.has(l) ? "hot" : ""}">${l} → ${m ?? "·"}</span>`).join("");
+      const wa = s.host ? (s.flash / s.host).toFixed(2) : "-";
+      out("count").innerHTML = `<span><b>${s.host}</b>host writes</span><span><b>${s.flash}</b>flash writes</span><span><b>${s.erases.reduce((a, b) => a + b, 0)}</b>erases</span><span><b>${wa}</b>write amp.</span>`;
+      out("pos").textContent = `step ${i + 1} / ${OPS.length}`;
+      out("msg").innerHTML = o.msg;
+      $<HTMLButtonElement>(root, `[data-act="back"]`).disabled = i === 0;
+      $<HTMLButtonElement>(root, `[data-act="next"]`).disabled = i === OPS.length - 1;
+    };
+
+    $(root, `[data-act="back"]`).addEventListener("click", () => { i = Math.max(0, i - 1); render(); });
+    $(root, `[data-act="next"]`).addEventListener("click", () => { i = Math.min(OPS.length - 1, i + 1); render(); });
+    render();
+  });
+</script>

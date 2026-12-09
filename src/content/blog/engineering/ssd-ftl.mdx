@@ -1,0 +1,75 @@
+---
+title: "The flash translation layer: how an SSD handles overwrites"
+pubDate: 2026-12-09
+publish: true
+description: |
+  The flash chips inside an SSD can't overwrite data in place. A layer of firmware hides that, and it explains garbage collection, TRIM and why drives carry spare flash.
+tags: [deep-tech, storage, ssd]
+---
+
+import FtlSteps from "../../../components/engineering/FtlSteps.astro";
+
+Open a file on an SSD, seek to some offset and overwrite 4 KB. The drive accepts it like a hard disk would. But the flash chips inside the drive **can't do that**. Once a piece of flash is written, it can't be written again until a much bigger piece around it is erased [^1] [^2].
+
+So the drive pretends. It exposes a plain array of blocks you can overwrite at will, and a piece of firmware in the controller turns that into something flash can actually do. That firmware is the **flash translation layer** (FTL) [^2]. It explains most of the odd things about SSDs: why a drive writes more than you asked it to, why `fstrim` exists, and why a drive has more flash than it advertises.
+
+## Pages and blocks
+
+NAND flash has three operations: read, **program** (write) and **erase**. Reads and programs work on a **page**. Erase works only on a whole **block**, which is a group of pages. A page that has been programmed can't be programmed again until its whole block is erased [^1] [^2].
+
+In the flash part one SSD design study was based on, a page was 4 KB and a block was 64 pages (256 KB). Reading a page took 25 µs, programming one 200 µs and erasing a block 1.5 ms [^1]. Newer drives use pages of 2 KB to 16 KB and blocks from hundreds of KB to a few MB [^2].
+
+Two more rules make it worse:
+
+1. Pages inside a block must be programmed in order, from low to high [^1] [^2].
+2. Every erase wears the block out a little. A block survives only a limited number of program/erase cycles: 100K for the flash in that study, and on the order of 10³ for recent commercial SSDs [^1] [^2].
+
+So overwriting one page in place would mean reading the whole block, erasing it, and writing every page back. That's slow, and it burns an erase cycle for every small write.
+
+## Write somewhere else, then update a map
+
+The FTL never overwrites. A write goes to the **next erased page**, wherever that is. The FTL then records the new location in a **mapping table** from the **logical block address** (LBA, the address the host uses) to the physical page [^1] [^2]. The previous copy stays on the chip, but nothing points to it anymore. It's **stale**: dead data taking up space.
+
+The mapping table lives in the controller's RAM, and it isn't small. With one entry per 2 KB page, a 512 GB SSD would need 2 GB of RAM just for the map. That's why some FTLs, called on-demand FTLs, keep the full map in flash and cache only the parts in use [^2].
+
+## Garbage collection
+
+Every overwrite leaves a stale page behind, and erased pages run out. At some point the FTL has to get space back. It picks a **victim block**, copies the pages in it that are still valid to somewhere else, and erases the block [^1]. That's **garbage collection** (GC).
+
+A simple policy is **greedy**: pick the block with the most stale pages, since that's the one with the least to copy [^1].
+
+The copies are writes the host never asked for. The ratio of what the drive writes to flash to what the host asked it to write is called **write amplification**. In the worst case, when stale pages are spread evenly across all blocks, every new write costs N − 1 extra writes for cleaning, where N is the number of pages in a block [^1].
+
+Step through a toy SSD with 4 blocks of 4 pages:
+
+<FtlSteps />
+
+## Spare flash
+
+To garbage collect, the FTL needs at least one erased block to copy the valid pages into. If the drive had exactly as much flash as it advertises, a full drive would have nowhere to go.
+
+So SSDs carry spare blocks that aren't counted in the advertised capacity. This is **overprovisioning**. The more spare flash there is, the less often the FTL has to clean blocks in the middle of a host write. The trade-off is capacity you pay for but can't use [^1].
+
+## TRIM
+
+The widget showed the other half of the problem. When you delete a file, the filesystem marks its blocks free in its own metadata. The drive is never told. An SSD that emulates a plain disk has no idea which sectors are free, so as far as it's concerned, it's always full [^1]. GC keeps copying dead files around as if they still mattered.
+
+**TRIM** (Linux calls it **discard**) is how the filesystem tells the drive which LBAs it no longer uses. On Linux, `fstrim` discards all unused blocks of a mounted filesystem in one go. The other option is mounting with `-o discard`. The man page warns that trimming too often can shorten the life of poor quality SSDs, and suggests once a week for most desktop and server systems [^3]. Delaying it isn't free though: data the drive still thinks is valid raises its space usage, and with it the cost of garbage collection [^2].
+
+## Wear leveling
+
+Greedy GC has a blind spot. Blocks holding data that never changes are never picked as victims, so all the erasing lands on the blocks holding data that keeps changing. If half the drive holds data that never changes, half the drive's erase cycles go unused while the other half wears out [^1].
+
+FTLs counter this with **wear leveling**. Dynamic wear leveling picks a less worn block whenever it needs a fresh one. Static wear leveling goes further and moves rarely changing data out of a lightly worn block so that block can take the busy data [^2]. Static wear leveling is itself extra copying, so it costs writes too [^2].
+
+## Final Thoughts
+
+The FTL is firmware, and designs vary a lot between drives [^2]. A few things hold for all of them though:
+
+1. Overwrites scattered across the whole drive are the worst case. Stale pages end up spread over every block, so each victim still has valid pages to copy [^1].
+2. Data that gets deleted around the same time should be written around the same time. Then whole blocks go stale together and GC can erase them without copying anything [^2].
+3. An SSD only knows a file is gone if something tells it. Keep TRIM on.
+
+[^1]: [Design Tradeoffs for SSD Performance](https://www.usenix.org/legacy/event/usenix08/tech/full_papers/agrawal/agrawal.pdf), USENIX ATC 2008.
+[^2]: [The Unwritten Contract of Solid State Drives](https://pages.cs.wisc.edu/~jhe/eurosys17-he.pdf), EuroSys 2017.
+[^3]: [fstrim(8)](https://man7.org/linux/man-pages/man8/fstrim.8.html), Linux manual page.
