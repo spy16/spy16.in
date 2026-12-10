@@ -1,0 +1,100 @@
+---
+title: "WireGuard: routing packets by public key"
+pubDate: 2026-12-10
+publish: true
+description: |
+  WireGuard replaces a VPN's layers of config with one table: each peer's public key and the IPs it may use. That table both routes outgoing packets and filters incoming ones.
+tags: [deep-tech, security, networking, vpn]
+---
+
+import WgSteps from "../../../components/engineering/WgSteps.astro";
+
+A classic Linux VPN has a lot of moving parts. With IPsec, a kernel transform layer decides which key and cipher apply to which packets, a userspace daemon fills it in after a key exchange, and the firewall has its own separate rules for IPsec traffic. OpenVPN is a long-running userspace daemon carrying a full TLS stack [^1].
+
+WireGuard gives you a network interface, `wg0`, and one table. Each row is a **public key** and a list of **IP addresses**. That single table decides where an outgoing packet goes and whether an incoming packet is allowed in. WireGuard calls it **cryptokey routing** [^1] [^3].
+
+## A peer is a public key
+
+In WireGuard, a peer is identified by nothing but its **public key**: a 32-byte Curve25519 key, 44 characters in Base64 [^1]. There are no usernames and no certificates. You exchange public keys some other way, like you would SSH keys, and WireGuard deliberately doesn't care how [^1] [^3].
+
+A server's config looks like this [^2]:
+
+```ini
+[Interface]
+PrivateKey = yAnz...
+ListenPort = 51820
+
+[Peer]
+PublicKey = xTIB...
+Endpoint = 203.0.113.7:51820
+AllowedIPs = 10.192.122.3/32, 10.192.124.0/24
+
+[Peer]
+PublicKey = gN65...
+AllowedIPs = 10.10.10.230/32
+```
+
+The man page defines **AllowedIPs** as the addresses "from which incoming traffic for this peer is allowed and to which outgoing traffic for this peer is directed" [^2]. One list, two jobs.
+
+## Outgoing: a routing table
+
+When a packet is sent out through `wg0` [^1]:
+
+1. WireGuard looks up its **destination IP** in the allowed IPs of every peer. A match picks the peer.
+2. The packet is encrypted with that peer's current session key (ChaCha20-Poly1305), and a small header is added.
+3. The result is sent as a UDP packet to that peer's **endpoint**: its public IP and port.
+
+If no peer matches, there's no key to encrypt with. The packet is dropped and the sender gets "no route to host" [^1].
+
+## Incoming: an access list
+
+When a UDP packet arrives on the listening port [^1]:
+
+1. The header says which session it belongs to. WireGuard tries to decrypt and authenticate it with that session's key. If that fails, the packet is dropped.
+2. The packet decrypted, so it really came from that peer. The peer's endpoint is updated to the packet's outer source address.
+3. WireGuard looks up the **inner source IP** in the same table. If that address doesn't belong to the same peer, the packet is dropped.
+4. Otherwise it's handed to `wg0` like a packet from any other interface.
+
+Step 3 is the important one. The table is checked in reverse: "which peer would I send to for this source IP, and is it the one that sent this?" So replies to an address always go back to the same peer that's allowed to send from it [^1].
+
+Step through a server with three peers:
+
+<WgSteps />
+
+## Roaming
+
+A peer's endpoint is optional. If it's missing, WireGuard fills it in from the outer source address of the first correctly authenticated packet, and keeps updating it from the most recent one [^1] [^2]. That's why a server config usually has no endpoints for its clients, and why a phone can switch from Wi-Fi to mobile data without reconnecting. Both sides roam [^3].
+
+The outer address isn't authenticated, so an attacker in the middle could rewrite it. All that gets them is packets sent to the wrong place. They still can't read or change anything, and dropping packets was already possible from that position [^1].
+
+NAT is the catch. A peer behind NAT that rarely sends anything can have its NAT mapping expire, and then nobody can reach it. `PersistentKeepalive` sends an empty authenticated packet at a fixed interval to keep the mapping open [^2].
+
+## Sessions you never configure
+
+The table has keys and IPs, but no sessions, and no "connect" button. Those happen underneath [^1]:
+
+1. The first packet to a peer is queued while a **1-RTT handshake** runs: one message there, one back. It's based on the Noise protocol framework's "IK" pattern.
+2. Session keys rotate. The side that started the current session starts a new handshake once it's 120 seconds old, and no session is used past 180 seconds. Each new session has fresh keys, which gives **perfect forward secrecy**: stealing a key later doesn't decrypt old traffic.
+3. If a peer receives data but has nothing to send back for 10 seconds, it sends an empty authenticated packet. Every data packet gets some reply, so a missing reply means the session is broken. When nobody has anything to send, the link is completely silent.
+
+## Silence
+
+WireGuard never replies to a packet it can't authenticate, and keeps no state for it [^1]. A port scanner sending junk to UDP 51820 gets nothing back, so the port looks closed.
+
+That forces the very first handshake message to already prove who sent it. To stop someone replaying an old one, it carries an encrypted timestamp, and the receiver rejects any timestamp that isn't newer than the last one it saw from that peer [^1].
+
+Checking a handshake costs a Curve25519 operation, which an attacker could flood. Under load, a server can answer a handshake with an encrypted **cookie** tied to the sender's IP address instead of processing it. The sender has to come back with that cookie, which proves it owns the IP, so the server can rate-limit by IP. And it only replies at all if the message proves the sender knows the server's public key [^1].
+
+## Final Thoughts
+
+The simplicity comes from things WireGuard deliberately leaves out [^1]:
+
+1. **Layer 3 only.** It carries IP packets, not Ethernet frames.
+2. **No cipher negotiation.** There's exactly one set of algorithms. If one of them breaks, every peer has to upgrade.
+3. **No key distribution.** Getting public keys to the right machines is left to you.
+
+In exchange, a firewall rule on `wg0` that says "from 10.10.10.230" actually means "from the holder of this one private key".
+
+[^1]: [WireGuard: Next Generation Kernel Network Tunnel](https://www.wireguard.com/papers/wireguard.pdf), WireGuard whitepaper.
+[^2]: [wg(8)](https://git.zx2c4.com/wireguard-tools/about/src/man/wg.8), WireGuard tools manual page.
+[^3]: [WireGuard: Conceptual Overview](https://www.wireguard.com/#conceptual-overview), wireguard.com.

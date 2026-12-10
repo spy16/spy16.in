@@ -1,0 +1,126 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="wg-steps">
+  <span class="w-label">wg0 on a server, listening on UDP 51820 · its cryptokey routing table</span>
+  <div class="wg-table">
+    <div class="wg-row wg-head"><span>peer key</span><span>allowed IPs</span><span>endpoint</span></div>
+    <div data-out="rows"></div>
+  </div>
+  <div class="wg-pkt" data-out="pkt"></div>
+  <div class="ps-nav">
+    <button class="w-btn ghost" data-act="back">Back</button>
+    <span class="ps-cyc" data-out="pos"></span>
+    <button class="w-btn" data-act="next">Next step</button>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .wg-table { display: grid; gap: 3px; font: 0.7rem/1.4 var(--font-mono); }
+  .w .wg-row { display: grid; grid-template-columns: 3.4rem 1fr 1fr; gap: 0.4rem; align-items: center; padding: 0.3rem 0.4rem; border: 1px solid var(--rule); border-radius: 0.3rem; }
+  .w .wg-row > span { overflow-wrap: anywhere; }
+  .w .wg-head { border: none; color: var(--color-dim); font-size: 0.64rem; padding-bottom: 0; }
+  .w .wg-row.hit { border-color: var(--fwd); background: var(--fwd-soft); }
+  .w .wg-row.bad { border-color: var(--grad); background: var(--grad-soft); }
+  .w .wg-row b { color: var(--color-fg); }
+  .w .wg-row .ip.hit { color: var(--fwd); font-weight: 700; }
+  .w .wg-row .chg { color: var(--ok); font-weight: 700; }
+  .w .wg-pkt { display: grid; gap: 4px; font: 0.72rem/1.45 var(--font-mono); border: 1px dashed var(--rule); border-radius: 0.4rem; padding: 0.45rem 0.55rem; }
+  .w .wg-pkt .k { color: var(--color-dim); }
+  .w .wg-pkt .lay { display: grid; grid-template-columns: 3.6rem 1fr; gap: 0.4rem; }
+  .w .wg-pkt .v { font-weight: 700; }
+  .w .wg-pkt .v.ok { color: var(--ok); }
+  .w .wg-pkt .v.drop { color: var(--grad); }
+  .w .ps-nav { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+  .w .ps-cyc { font: 0.8rem var(--font-mono); color: var(--color-dim); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  type Peer = { key: string; allowed: string[]; endpoint: string };
+  type Step = {
+    dir: "out" | "in" | "none";
+    outer?: string;
+    session?: string;
+    inner?: string;
+    look?: string;
+    endpoint?: { key: string; to: string };
+    verdict?: string;
+    ok?: boolean;
+    msg: string;
+  };
+
+  const PEERS: Peer[] = [
+    { key: "xTIB…", allowed: ["10.192.122.3/32", "10.192.124.0/24"], endpoint: "203.0.113.7:51820" },
+    { key: "TrMv…", allowed: ["10.192.122.4/32", "192.168.0.0/16"], endpoint: "192.0.2.44:51820" },
+    { key: "gN65…", allowed: ["10.10.10.230/32"], endpoint: "" },
+  ];
+
+  const STEPS: Step[] = [
+    { dir: "none", msg: "Each peer is just a <b>public key</b> and the list of IPs it's allowed to use. Some peers have a known <b>endpoint</b> (a public IP and UDP port). gN65… doesn't: it's a phone, and the server doesn't know where it is yet." },
+    { dir: "out", inner: "10.192.122.1 → 192.168.87.21", look: "192.168.87.21", session: "TrMv…", outer: "→ 192.0.2.44:51820", verdict: "encrypted and sent", ok: true, msg: "A program on the server sends a packet to 192.168.87.21 through wg0. WireGuard looks up the <b>destination</b> in the table. It falls in 192.168.0.0/16, which belongs to TrMv…. So the packet is encrypted with TrMv…'s session key and sent as a UDP packet to TrMv…'s endpoint." },
+    { dir: "out", inner: "10.192.122.1 → 10.99.0.5", look: "10.99.0.5", verdict: "dropped: no route to host", ok: false, msg: "A packet to 10.99.0.5. No peer's allowed IPs cover it, so there's no key to encrypt it with. WireGuard drops it and tells the sender \"no route to host\"." },
+    { dir: "in", outer: "198.51.100.9:21841 → :51820", session: "gN65…", inner: "10.10.10.230 → 10.192.122.1", look: "10.10.10.230", verdict: "accepted onto wg0", ok: true, endpoint: { key: "gN65…", to: "198.51.100.9:21841" }, msg: "The phone gN65… connects and sends a packet. It decrypts with gN65…'s session key, so it really came from gN65…. Now the inner <b>source</b> IP is looked up: 10.10.10.230 belongs to gN65…, the same peer. Accepted. The server also <b>learns gN65…'s endpoint</b> from the outer UDP source address." },
+    { dir: "in", outer: "192.0.2.201:38012 → :51820", session: "gN65…", inner: "10.10.10.230 → 10.192.122.1", look: "10.10.10.230", verdict: "accepted onto wg0", ok: true, endpoint: { key: "gN65…", to: "192.0.2.201:38012" }, msg: "The phone moves from Wi-Fi to mobile data. Its packets now arrive from a completely different IP and port. They still decrypt with gN65…'s key, so the server just updates the endpoint. <b>That's roaming</b>: no reconnect, no new handshake." },
+    { dir: "in", outer: "203.0.113.7:51820 → :51820", session: "xTIB…", inner: "10.10.10.230 → 10.192.122.1", look: "10.10.10.230", verdict: "dropped: source belongs to gN65…", ok: false, msg: "A packet decrypts with xTIB…'s key, but inside it claims to come from 10.10.10.230. The table says that address belongs to gN65…, not xTIB…. Dropped. A peer can't pretend to be another peer's IP." },
+    { dir: "in", outer: "203.0.113.66:4444 → :51820", verdict: "dropped silently", ok: false, msg: "A port scanner sends junk to UDP 51820. It doesn't authenticate as any peer, so it's dropped. WireGuard sends nothing back and keeps no state for it. To the scanner, the port looks closed." },
+    { dir: "none", msg: "So every packet that makes it onto wg0 came from the peer whose allowed IPs include its source address. A firewall rule on wg0 can trust that source IP: <b>\"from 10.10.10.230\" means \"from key gN65…\"</b>." },
+  ];
+
+  const toInt = (ip: string) => ip.split(".").reduce((a, o) => a * 256 + +o, 0);
+  const inCidr = (ip: string, cidr: string) => {
+    const [net, bits] = cidr.split("/");
+    const size = 2 ** (32 - +bits);
+    return Math.floor(toInt(ip) / size) === Math.floor(toInt(net) / size);
+  };
+  const lookup = (ip: string) => PEERS.find((p) => p.allowed.some((c) => inCidr(ip, c)));
+
+  const endpointsAt = (i: number) => {
+    const eps = Object.fromEntries(PEERS.map((p) => [p.key, p.endpoint]));
+    for (let j = 0; j <= i; j++) { const e = STEPS[j].endpoint; if (e) eps[e.key] = e.to; }
+    return eps;
+  };
+
+  mountAll("wg-steps", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    let i = 0;
+
+    const render = () => {
+      const s = STEPS[i], eps = endpointsAt(i), prev = i ? endpointsAt(i - 1) : endpointsAt(-1);
+      const owner = s.look ? lookup(s.look) : undefined;
+      out("rows").innerHTML = PEERS.map((p) => {
+        const hit = owner?.key === p.key;
+        const bad = s.dir === "in" && s.session === p.key && owner?.key !== p.key;
+        const ips = p.allowed.map((c) => `<span class="ip${hit && s.look && inCidr(s.look, c) ? " hit" : ""}">${c}</span>`).join("<br>");
+        const ep = eps[p.key] || "unknown";
+        return `<div class="wg-row${hit ? " hit" : bad ? " bad" : ""}"><b>${p.key}</b><span>${ips}</span><span class="${eps[p.key] !== prev[p.key] ? "chg" : ""}">${ep}</span></div>`;
+      }).join("");
+      const lines: string[] = [];
+      if (s.dir === "out") {
+        lines.push(`<div class="lay"><span class="k">inner</span><span>${s.inner}</span></div>`);
+        lines.push(`<div class="lay"><span class="k">lookup</span><span>dst ${s.look} → ${owner ? owner.key : "no peer"}</span></div>`);
+        if (s.outer) lines.push(`<div class="lay"><span class="k">outer</span><span>UDP ${s.outer}</span></div>`);
+      } else if (s.dir === "in") {
+        lines.push(`<div class="lay"><span class="k">outer</span><span>UDP ${s.outer}</span></div>`);
+        lines.push(`<div class="lay"><span class="k">decrypt</span><span>${s.session ? `ok, key ${s.session}` : "fails, no peer"}</span></div>`);
+        if (s.inner) lines.push(`<div class="lay"><span class="k">inner</span><span>${s.inner}</span></div>`);
+        if (s.look) lines.push(`<div class="lay"><span class="k">lookup</span><span>src ${s.look} → ${owner ? owner.key : "no peer"}</span></div>`);
+      } else {
+        lines.push(`<span class="k">no packet</span>`);
+      }
+      if (s.verdict) lines.push(`<span class="v ${s.ok ? "ok" : "drop"}">${s.verdict}</span>`);
+      out("pkt").innerHTML = lines.join("");
+      out("pos").textContent = `step ${i + 1} / ${STEPS.length}`;
+      out("msg").innerHTML = s.msg;
+      $<HTMLButtonElement>(root, `[data-act="back"]`).disabled = i === 0;
+      $<HTMLButtonElement>(root, `[data-act="next"]`).disabled = i === STEPS.length - 1;
+    };
+
+    $(root, `[data-act="back"]`).addEventListener("click", () => { i = Math.max(0, i - 1); render(); });
+    $(root, `[data-act="next"]`).addEventListener("click", () => { i = Math.min(STEPS.length - 1, i + 1); render(); });
+    render();
+  });
+</script>
