@@ -1,0 +1,161 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="linear-scan-steps">
+  <span class="w-label">8 instructions, 7 values, 2 registers</span>
+  <div class="ls-code" data-out="code"></div>
+  <div class="ls-chart" data-out="chart"></div>
+  <div class="ls-regs" data-out="regs"></div>
+  <div class="ps-nav">
+    <button class="w-btn ghost" data-act="back">Back</button>
+    <span class="ps-cyc" data-out="pos"></span>
+    <button class="w-btn" data-act="next">Next step</button>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .ls-code { display: grid; gap: 1px; font: 0.74rem/1.45 var(--font-mono); }
+  .w .ls-code div { display: grid; grid-template-columns: 1.3rem 1fr; gap: 0.3rem; padding: 0 0.3rem; border-radius: 0.2rem; }
+  .w .ls-code div > span:first-child { color: var(--color-dim); text-align: right; }
+  .w .ls-code div.cur { background: var(--fwd-soft); }
+  .w .ls-code .sp { color: var(--grad); font-weight: 700; }
+  .w .ls-chart { display: grid; gap: 3px; font: 0.7rem var(--font-mono); }
+  .w .ls-line { display: grid; grid-template-columns: 1.4rem repeat(8, 1fr); gap: 2px; align-items: center; }
+  .w .ls-line > span:first-child { color: var(--color-fg); font-weight: 700; }
+  .w .ls-axis { color: var(--color-dim); font-size: 0.62rem; text-align: center; }
+  .w .ls-axis.cur { color: var(--color-fg); font-weight: 700; }
+  .w .ls-cell { height: 1.05rem; border-radius: 2px; }
+  .w .ls-cell.todo { background: var(--rule); }
+  .w .ls-cell.r1 { background: var(--fwd); }
+  .w .ls-cell.r2 { background: var(--ok); }
+  .w .ls-cell.mem { background: repeating-linear-gradient(45deg, var(--grad) 0 3px, transparent 3px 6px); border: 1px solid var(--grad); }
+  .w .ls-cell.now { outline: 2px solid var(--color-fg); outline-offset: 0; }
+  .w .ls-regs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; font: 0.7rem/1.4 var(--font-mono); }
+  .w .ls-regs > div { border: 1px solid var(--rule); border-radius: 0.3rem; padding: 0.25rem 0.35rem; color: var(--color-dim); }
+  .w .ls-regs b { color: var(--color-fg); }
+  .w .ls-regs > div.act { grid-column: 1 / -1; border: none; padding: 0 0.1rem; }
+  .w .ls-regs .r1 b { color: var(--fwd); }
+  .w .ls-regs .r2 b { color: var(--ok); }
+  .w .ls-regs .mem b { color: var(--grad); }
+  .w .ps-nav { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+  .w .ps-cyc { font: 0.8rem var(--font-mono); color: var(--color-dim); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  const R = 2;
+  const CODE = ["a = p.x", "b = p.y", "n = p.count", "t = a * a", "u = b * b", "d = t + u", "q = sqrt(d)", "return q / n"];
+
+  type Interval = { v: string; start: number; end: number };
+  type Where = "r1" | "r2" | "mem";
+  type Snap = { at: number; where: Record<string, Where>; active: Interval[]; free: Where[]; expired: string[]; spilled?: string };
+
+  const intervals = (): Interval[] => {
+    const out: Interval[] = [];
+    CODE.forEach((line, i) => {
+      const def = line.match(/^(\w) =/)?.[1];
+      if (def) out.push({ v: def, start: i + 1, end: i + 1 });
+      const rhs = line.replace(/^(\w) =/, "").replace(/p\.\w+|sqrt|return/g, "");
+      for (const u of rhs.match(/\b[a-z]\b/g) ?? []) out.find((x) => x.v === u)!.end = i + 1;
+    });
+    return out.sort((x, y) => x.start - y.start);
+  };
+
+  const INTERVALS = intervals();
+
+  // An interval ending at instruction i is expired when one starts at i: the instruction reads its operands before it writes its result.
+  const scan = (): Snap[] => {
+    const where: Record<string, Where> = {};
+    let active: Interval[] = [];
+    let free: Where[] = ["r1", "r2"];
+    const snaps: Snap[] = [];
+    for (const i of INTERVALS) {
+      const expired = active.filter((j) => j.end <= i.start);
+      for (const j of expired) free.push(where[j.v]);
+      active = active.filter((j) => j.end > i.start);
+      free.sort();
+      let spilled: string | undefined;
+      if (active.length === R) {
+        const last = active[active.length - 1];
+        if (last.end > i.end) {
+          where[i.v] = where[last.v];
+          where[last.v] = "mem";
+          spilled = last.v;
+          active = [...active.slice(0, -1), i];
+        } else {
+          where[i.v] = "mem";
+          spilled = i.v;
+        }
+      } else {
+        where[i.v] = free.shift()!;
+        active = [...active, i];
+      }
+      active.sort((x, y) => x.end - y.end);
+      snaps.push({ at: i.start, where: { ...where }, active: [...active], free: [...free], expired: expired.map((j) => j.v), spilled });
+    }
+    return snaps;
+  };
+
+  const SNAPS = scan();
+
+  const STEPS: { snap?: Snap; final?: boolean; msg: string }[] = [
+    { msg: "Each value is <b>live</b> from the instruction that writes it to the last one that reads it. That range is its <b>live interval</b>, one row each. Values whose bars overlap need a register at the same time. At instruction 3, a, b and n are all live, and there are only 2 registers. Something has to go to memory." },
+    { snap: SNAPS[0], msg: "Walk the intervals in order of start. <b>a</b> starts at 1. Both registers are free, so a gets r1. The <b>active</b> list holds the intervals currently in registers, sorted by where they end." },
+    { snap: SNAPS[1], msg: "<b>b</b> starts at 2 and gets r2. Now both registers are taken." },
+    { snap: SNAPS[2], msg: "<b>n</b> starts at 3. Nothing in active has ended, and there's no free register. Something must <b>spill</b>, i.e. live in memory instead. The rule: spill whichever interval <b>ends last</b>. That's n itself (ends at 8), not b (ends at 5). n isn't needed until the very end, so it goes to a stack slot." },
+    { snap: SNAPS[3], msg: "<b>t</b> starts at 4. Instruction 4 reads a for the last time, so a's interval is over and r1 is free again. t takes r1." },
+    { snap: SNAPS[4], msg: "<b>u</b> starts at 5. b is done, so u takes b's old register, r2." },
+    { snap: SNAPS[5], msg: "<b>d</b> starts at 6. Both t and u expire there, and d takes r1." },
+    { snap: SNAPS[6], msg: "<b>q</b> starts at 7, d expires, and q takes r1. One pass over 7 intervals, and every decision only looked at the active list." },
+    { final: true, msg: "The allocator rewrites the code with real registers. n lives in a stack slot: instruction 3 writes it to memory and instruction 8 reads it back. Had it spilled b at step 3 instead, n would still be the interval ending last when u arrives at 5, and it would get spilled then too. Two values in memory instead of one." },
+  ];
+
+  const CLS: Record<Where, string> = { r1: "r1", r2: "r2", mem: "mem" };
+
+  mountAll("linear-scan-steps", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    let i = 0;
+
+    const render = () => {
+      const st = STEPS[i], s = st.final ? SNAPS[SNAPS.length - 1] : st.snap;
+      const name = (v: string) => (s?.where[v] === "mem" ? `<span class="sp">[sp+8]</span>` : s?.where[v] ?? v);
+      out("code").innerHTML = CODE.map((line, k) => {
+        let text = line;
+        if (st.final) {
+          text = line.replace(/\b([a-z])\b(?!\.)/g, (m) => (INTERVALS.some((x) => x.v === m) ? name(m) : m));
+        }
+        return `<div class="${s && !st.final && s.at === k + 1 ? "cur" : ""}"><span>${k + 1}</span><span>${text}</span></div>`;
+      }).join("");
+      const axis = `<div class="ls-line"><span></span>${CODE.map((_, k) => `<span class="ls-axis${s && !st.final && s.at === k + 1 ? " cur" : ""}">${k + 1}</span>`).join("")}</div>`;
+      out("chart").innerHTML = axis + INTERVALS.map((iv) => {
+        const w = s?.where[iv.v];
+        const cells = CODE.map((_, k) => {
+          const p = k + 1;
+          if (p < iv.start || p > iv.end) return `<span></span>`;
+          const now = s && !st.final && s.at === iv.start && p === iv.start;
+          return `<span class="ls-cell ${w ? CLS[w] : "todo"}${now ? " now" : ""}"></span>`;
+        }).join("");
+        return `<div class="ls-line"><span>${iv.v}</span>${cells}</div>`;
+      }).join("");
+      if (!s) {
+        out("regs").innerHTML = `<div class="r1"><b>r1</b> free</div><div class="r2"><b>r2</b> free</div><div class="mem"><b>stack</b> empty</div>`;
+      } else {
+        const holder = (r: Where) => s.active.find((x) => s.where[x.v] === r)?.v;
+        const mem = Object.keys(s.where).filter((v) => s.where[v] === "mem");
+        const act = st.final ? "" : `<div class="act">active, by end: ${s.active.map((x) => `${x.v} (ends ${x.end})`).join(", ")}</div>`;
+        out("regs").innerHTML = `<div class="r1"><b>r1</b> ${holder("r1") ?? "free"}</div><div class="r2"><b>r2</b> ${holder("r2") ?? "free"}</div><div class="mem"><b>stack</b> ${mem.join(", ") || "empty"}</div>${act}`;
+      }
+      out("pos").textContent = `step ${i + 1} / ${STEPS.length}`;
+      out("msg").innerHTML = st.msg;
+      $<HTMLButtonElement>(root, `[data-act="back"]`).disabled = i === 0;
+      $<HTMLButtonElement>(root, `[data-act="next"]`).disabled = i === STEPS.length - 1;
+    };
+
+    $(root, `[data-act="back"]`).addEventListener("click", () => { i = Math.max(0, i - 1); render(); });
+    $(root, `[data-act="next"]`).addEventListener("click", () => { i = Math.min(STEPS.length - 1, i + 1); render(); });
+    render();
+  });
+</script>

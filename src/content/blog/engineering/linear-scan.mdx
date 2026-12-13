@@ -1,0 +1,81 @@
+---
+title: "Linear scan register allocation: fitting values into registers in one pass"
+pubDate: 2026-12-13
+publish: true
+description: |
+  A compiler has far more values than the CPU has registers. Linear scan decides which ones get a register in a single pass, which is why JIT compilers like it.
+tags: [deep-tech, compilers, jit]
+---
+
+import LinearScanSteps from "../../../components/engineering/LinearScanSteps.astro";
+
+Every value a function computes has to live somewhere while it's needed. The best place is a **register**, which the CPU reads directly. But there are only a handful of registers, and a function can have many more values than that. Whatever doesn't fit goes to the stack in memory. That costs a store when the value is written and a load every time it's read. This is called **spilling**.
+
+Deciding which values get registers is **register allocation**, and it matters a lot. Good allocation can make some benchmarks an order of magnitude faster than poor or no allocation [^1]. For a JIT compiler, which compiles while your program runs, the allocator also has to be fast. One fast allocator is **linear scan** [^1].
+
+## Live ranges
+
+A value is **live** from the instruction that writes it until the last instruction that reads it. Two values that are live at the same time can't share a register. Two values that are never live at the same time can [^1].
+
+Take this:
+
+```
+1  a = p.x
+2  b = p.y
+3  n = p.count
+4  t = a * a
+5  u = b * b
+6  d = t + u
+7  q = sqrt(d)
+8  return q / n
+```
+
+`a` is live from line 1 to line 4. `n` is written on line 3 but not read until line 8, so it's live for almost the whole function. With 2 registers, line 3 already needs 3 values at once (`a`, `b` and `n`), so something has to spill.
+
+## The classic approach: graph coloring
+
+The traditional way to allocate registers builds an **interference graph**. Each live range is a node, and an edge connects two live ranges that are live at the same time. Allocating R registers is then coloring the graph with R colors, so no two connected nodes get the same color. If that's impossible, some nodes are removed, i.e. spilled, until it works [^1].
+
+It produces good code. But the graph can have a number of edges quadratic in the number of live ranges [^1], and even heuristic implementations take quadratic time. That's too slow for a JIT compiling code in the middle of an interactive program [^2].
+
+## Linear scan
+
+Linear scan doesn't build a graph. It numbers the instructions and turns each value's live range into a single **live interval** [start, end]: from the first instruction it's live at to the last [^1]. Two values interfere exactly when their intervals overlap.
+
+The intervals are sorted by start point. Then one pass [^1]:
+
+1. Keep an **active** list: the intervals currently holding a register, sorted by end point.
+2. At each new interval, first **expire** every active interval that ended before it starts, and free its register.
+3. If a register is free, give it to the new interval.
+4. If not, spill whichever interval **ends last**: the new one, or the last one in active. If it's the one in active, the new interval takes its register.
+
+Step through the code above with 2 registers:
+
+<LinearScanSteps />
+
+Why spill the one that ends last? It's the value that would hold a register for the longest time. In straight-line code where every value is written once and read once, this choice gives the minimum possible number of spills [^1]. It's the same idea as the optimal page replacement policy for virtual memory: evict the page that's needed furthest in the future [^1].
+
+**Note**: the widget lets a value hand its register to the value written by the instruction that reads it for the last time (e.g., `a` to `t` on line 4), since an instruction reads its operands before it writes its result. The paper's pseudocode treats intervals that touch at a point as overlapping.
+
+## How fast, how good
+
+Because active never holds more than R intervals, the whole pass is O(V) for V values if R is a constant. With a balanced tree for active it's O(V log R) [^1].
+
+In the original evaluation, linear scan was up to several times faster than a fast graph coloring allocator. The code it produced was within 12% of the speed of code from an aggressive graph coloring allocator on all but two benchmarks. A simpler scheme that just gives registers to the most frequently used values produced code several times slower [^1].
+
+## What it gives up
+
+The basic algorithm keeps things simple by being coarse [^1]:
+
+1. **An interval has no holes.** If a value is live, then dead for a while, then live again, its interval covers the gap too, and it holds its register the whole time.
+2. **No splitting.** A value is either in a register for its whole interval or in memory for all of it.
+3. **Instruction order matters.** Any numbering of instructions is correct, but the order changes how long the intervals are, and so the quality of the result.
+
+Later versions fix the first two. They track **lifetime holes** and **split** an interval, so a value can sit in a register for part of its life and in memory for the rest. One such allocator was built for the Java HotSpot client compiler. It compiled as fast as the client compiler's existing allocator, and integer benchmarks ran about 15% faster [^2].
+
+## Final Thoughts
+
+Linear scan gives up a little code quality to make one cheap pass. For an ahead-of-time compiler, spending more time on graph coloring might be worth it. For a JIT, compile time is part of your program's run time, so that trade is usually the right one [^1] [^2].
+
+[^1]: [Linear Scan Register Allocation](https://web.cs.ucla.edu/~palsberg/course/cs132/linearscan.pdf), ACM TOPLAS, 1999.
+[^2]: [Optimized Interval Splitting in a Linear Scan Register Allocator](https://www.ssw.uni-linz.ac.at/Research/Papers/Wimmer05/Wimmer05.pdf), VEE 2005.
