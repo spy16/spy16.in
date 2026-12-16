@@ -1,0 +1,168 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="page-walk-steps">
+  <span class="w-label">4-level paging, 4 KiB pages · physical addresses are examples</span>
+  <div class="pw-addr" data-out="addr"></div>
+  <div class="pw-walk" data-out="walk"></div>
+  <div class="pw-tlb" data-out="tlb"></div>
+  <div class="ps-nav">
+    <button class="w-btn ghost" data-act="back">Back</button>
+    <span class="ps-cyc" data-out="pos"></span>
+    <button class="w-btn" data-act="next">Next step</button>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .pw-addr { display: grid; gap: 4px; font: 0.72rem/1.4 var(--font-mono); }
+  .w .pw-addr .hex { color: var(--color-fg); font-weight: 700; }
+  .w .pw-fields { display: grid; grid-template-columns: repeat(4, 1fr) 1.2fr; gap: 3px; }
+  .w .pw-fields > div { border: 1px solid var(--rule); border-radius: 0.3rem; padding: 0.2rem 0.25rem; display: grid; gap: 1px; min-width: 0; }
+  .w .pw-fields span { overflow-wrap: anywhere; }
+  .w .pw-fields .nm { color: var(--color-dim); font-size: 0.6rem; }
+  .w .pw-fields .ix { color: var(--color-fg); font-weight: 700; }
+  .w .pw-fields .bn { color: var(--color-dim); font-size: 0.56rem; }
+  .w .pw-fields .cur { border-color: var(--fwd); background: var(--fwd-soft); }
+  .w .pw-fields .off { border-color: var(--grad); }
+  .w .pw-fields .off .ix { color: var(--grad); }
+  .w .pw-walk { display: grid; gap: 3px; font: 0.7rem/1.4 var(--font-mono); }
+  .w .pw-row { display: grid; grid-template-columns: 2.4rem 1fr; gap: 0.4rem; padding: 0.25rem 0.4rem; border: 1px solid var(--rule); border-radius: 0.3rem; color: var(--color-dim); }
+  .w .pw-row > span { overflow-wrap: anywhere; }
+  .w .pw-row b { color: var(--color-fg); }
+  .w .pw-row.todo { opacity: 0.45; }
+  .w .pw-row.cur { border-color: var(--fwd); background: var(--fwd-soft); color: var(--color-fg); }
+  .w .pw-row.done { color: var(--color-fg); }
+  .w .pw-row.miss { border-color: var(--grad); background: var(--grad-soft); color: var(--color-fg); }
+  .w .pw-row.skip { opacity: 0.35; text-decoration: line-through; }
+  .w .pw-row.res { border-style: dashed; }
+  .w .pw-row .ok { color: var(--ok); font-weight: 700; }
+  .w .pw-row .bad { color: var(--grad); font-weight: 700; }
+  .w .pw-tlb { display: grid; gap: 2px; font: 0.68rem/1.4 var(--font-mono); color: var(--color-dim); border: 1px dashed var(--rule); border-radius: 0.4rem; padding: 0.35rem 0.5rem; }
+  .w .pw-tlb b { color: var(--color-fg); }
+  .w .pw-tlb .hit { color: var(--ok); font-weight: 700; }
+  .w .pw-tlb .new { color: var(--fwd); font-weight: 700; }
+  .w .ps-nav { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+  .w .ps-cyc { font: 0.8rem var(--font-mono); color: var(--color-dim); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  // A page table entry either points at the next table, maps a frame, or is missing (not present).
+  type Entry = { next?: number; frame?: number; huge?: boolean };
+  type Tables = Record<number, Record<number, Entry>>;
+
+  const LEVELS = ["PGD", "PUD", "PMD", "PTE"];
+  const SHIFTS = [39, 30, 21, 12];
+  const CR3 = 0x1a3000;
+  const BASE: Tables = {
+    0x1a3000: { 254: { next: 0x2b7000 } },
+    0x2b7000: { 232: { next: 0x3c4000 } },
+    0x3c4000: { 225: { next: 0x4d9000 }, 227: { frame: 0x40000000, huge: true } },
+    0x4d9000: { 213: { frame: 0x5c1d2000 } },
+  };
+  const AFTER_FAULT: Tables = { ...BASE, 0x4d9000: { ...BASE[0x4d9000], 214: { frame: 0x5c1d3000 } } };
+
+  const hex = (n: number) => "0x" + n.toString(16);
+  const idx = (a: number, lvl: number) => Math.floor(a / 2 ** SHIFTS[lvl]) % 512;
+
+  type Row = { lvl: number; table: number; i: number; e?: Entry };
+  type Walk = { rows: Row[]; phys?: number; size?: number; fault?: boolean };
+
+  const walk = (a: number, t: Tables, cr3: number): Walk => {
+    const rows: Row[] = [];
+    let table = cr3;
+    for (let lvl = 0; lvl < 4; lvl++) {
+      const i = idx(a, lvl), e = t[table]?.[i];
+      rows.push({ lvl, table, i, e });
+      if (!e) return { rows, fault: true };
+      if (e.frame !== undefined) {
+        const size = 2 ** SHIFTS[lvl];
+        return { rows, phys: e.frame + (a % size), size };
+      }
+      table = e.next!;
+    }
+    return { rows, fault: true };
+  };
+
+  type Tlb = { page: number; frame: number; size: number };
+  const tlbOf = (w: Walk, a: number): Tlb => ({ page: Math.floor(a / w.size!), frame: w.phys! - (a % w.size!), size: w.size! });
+
+  type Step = { addr: number; t: Tables; cr3?: number; show: number; tlb: Tlb[]; hit?: boolean; addTlb?: boolean; msg: string };
+
+  const A = 0x7f3a1c2d5e78, B = 0x7f3a1c2d5f10, C = 0x7f3a1c2d6008, D = 0x7f3a1c6a3b10;
+  const wA = walk(A, BASE, CR3), wC = walk(C, AFTER_FAULT, CR3), wD = walk(D, BASE, CR3);
+  const T1 = [tlbOf(wA, A)], T2 = [...T1, tlbOf(wC, C)], T3 = [...T2, tlbOf(wD, D)];
+
+  const STEPS: Step[] = [
+    { addr: A, t: BASE, show: 0, tlb: [], msg: "A program loads from this <b>virtual address</b>. Only the low 48 bits are used. The top 16 must all copy bit 47, or the address is invalid. The 48 bits split into four 9-bit <b>indices</b>, one per table level, and a 12-bit <b>offset</b> inside a 4 KiB page. The TLB is empty, so the CPU has to walk the tables." },
+    { addr: A, t: BASE, show: 1, tlb: [], msg: "<b>CR3</b> holds the physical address of this process's top table, the <b>PGD</b>. A table is 512 entries of 8 bytes, exactly one 4 KiB page. Entry 254 is at 0x1a3000 + 254 × 8. The CPU reads it: present, and it points at a PUD table." },
+    { addr: A, t: BASE, show: 2, tlb: [], msg: "Second read: the <b>PUD</b> table, entry 232. It points at a PMD table. Each entry here covers 1 GiB of virtual addresses." },
+    { addr: A, t: BASE, show: 3, tlb: [], msg: "Third read: the <b>PMD</b> table, entry 225. Each entry covers 2 MiB. This one points at a table of PTEs." },
+    { addr: A, t: BASE, show: 4, tlb: T1, addTlb: true, msg: "Fourth read: <b>PTE</b> 213 holds the physical <b>frame</b>, 0x5c1d2000. Add the 12-bit offset and the load can finally happen. That was four memory reads before the one the program asked for. The CPU keeps the result in the <b>TLB</b>: this virtual page maps to that frame." },
+    { addr: B, t: BASE, show: 4, tlb: T1, hit: true, msg: "Another load, 152 bytes further on. Same 36-bit page number, so the TLB already has it. <b>No walk at all</b>: frame plus offset, done." },
+    { addr: C, t: BASE, show: 4, tlb: T1, msg: "Now the next page. TLB miss, so walk again. The first three entries are the same as before. But PTE 214 is <b>not present</b>: the program asked for this memory but never touched it, so no frame was allocated yet. The CPU raises a <b>page fault</b>." },
+    { addr: C, t: AFTER_FAULT, show: 4, tlb: T2, addTlb: true, msg: "The kernel's page fault handler allocates a frame, writes it into PTE 214 and returns. This time the walk succeeds, and the TLB gets a second entry. This is <b>lazy allocation</b>: memory costs a frame only once it's used." },
+    { addr: D, t: BASE, show: 3, tlb: T3, addTlb: true, msg: "An address in a <b>huge page</b>. PMD entry 227 has the page-size bit set, so it maps a 2 MiB frame directly. The walk stops after three reads, and the low 21 bits are all offset. One TLB entry now covers 512 times as much memory." },
+    { addr: D, t: BASE, cr3: 0x7e1000, show: 0, tlb: [], msg: "The kernel switches to another process and writes its PGD's address into CR3. The old entries describe the old address space, so without <b>PCID</b> that write flushes the whole TLB. The new process starts walking from scratch." },
+  ];
+
+  mountAll("page-walk-steps", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    let s = 0;
+
+    const render = () => {
+      const st = STEPS[s], cr3 = st.cr3 ?? CR3;
+      const w = walk(st.addr, st.t, CR3);
+      const hugeAt = st.show > 0 && w.size === 2 ** 21 ? 3 : -1;
+      const curLvl = !st.hit && st.show > 0 && st.show <= w.rows.length ? st.show - 1 : -1;
+      const fields = LEVELS.map((n, l) => {
+        if (l === hugeAt) return `<div class="off"><span class="nm">offset</span><span class="ix">·</span><span class="bn">${idx(st.addr, l).toString(2).padStart(9, "0")}</span></div>`;
+        const v = idx(st.addr, l);
+        return `<div class="${l === curLvl ? "cur" : ""}"><span class="nm">${n} ${SHIFTS[l] + 8}-${SHIFTS[l]}</span><span class="ix">${v}</span><span class="bn">${v.toString(2).padStart(9, "0")}</span></div>`;
+      }).join("");
+      const offBits = hugeAt === 3 ? 21 : 12;
+      const off = `<div class="off"><span class="nm">offset ${offBits === 21 ? "20" : "11"}-0</span><span class="ix">${hex(st.addr % 2 ** offBits)}</span></div>`;
+      out("addr").innerHTML = `<span>virtual <span class="hex">${hex(st.addr)}</span></span><div class="pw-fields">${fields}${off}</div>`;
+
+      const cr3Row = `<div class="pw-row done"><b>CR3</b><span>PGD table at ${hex(cr3)}</span></div>`;
+      let rows: string;
+      if (st.show === 0) {
+        rows = LEVELS.map((n) => `<div class="pw-row todo"><b>${n}</b><span>·</span></div>`).join("");
+      } else {
+        rows = w.rows.map((r) => {
+          let cls = st.hit ? "skip" : r.lvl < st.show - 1 ? "done" : r.lvl === st.show - 1 ? "cur" : "todo";
+          if (!r.e && !st.hit) cls = "miss";
+          const at = `${hex(r.table)}[${r.i}] = ${hex(r.table + r.i * 8)}`;
+          const ent = !r.e ? `<span class="bad">not present → page fault</span>` : r.e.frame !== undefined ? `→ ${r.e.huge ? "2 MiB " : ""}frame ${hex(r.e.frame)}${r.e.huge ? " (page-size bit)" : ""}` : `→ ${LEVELS[r.lvl + 1]} table ${hex(r.e.next!)}`;
+          if (r.lvl >= st.show) return `<div class="pw-row todo"><b>${LEVELS[r.lvl]}</b><span>·</span></div>`;
+          return `<div class="pw-row ${cls}"><b>${LEVELS[r.lvl]}</b><span>read ${at}<br>${ent}</span></div>`;
+        }).join("");
+        if (w.rows.length < 4) rows += `<div class="pw-row skip"><b>PTE</b><span>not needed</span></div>`;
+      }
+      const reads = st.hit ? 0 : w.rows.length;
+      const done = st.show >= w.rows.length && w.phys !== undefined;
+      const res = st.show === 0 ? "" : w.fault ? `<div class="pw-row res miss"><b>=</b><span class="bad">fault after ${reads} reads</span></div>` : done ? `<div class="pw-row res done"><b>=</b><span>physical <span class="ok">${hex(w.phys!)}</span> · ${reads} table reads</span></div>` : "";
+      out("walk").innerHTML = cr3Row + rows + res;
+
+      const cur = st.hit ? Math.floor(st.addr / 4096) : -1;
+      const last = st.addTlb ? st.tlb.length - 1 : -1;
+      const tlb = st.tlb.length === 0 ? "empty" : st.tlb.map((e, k) => {
+        const cls = e.page === cur ? "hit" : k === last ? "new" : "";
+        return `<span class="${cls}">page ${hex(e.page)} → ${hex(e.frame)} (${e.size === 4096 ? "4 KiB" : "2 MiB"})${cls === "hit" ? " hit" : ""}</span>`;
+      }).join("");
+      out("tlb").innerHTML = `<b>TLB</b>${st.tlb.length === 0 ? `<span>${tlb}</span>` : tlb}`;
+
+      out("pos").textContent = `step ${s + 1} / ${STEPS.length}`;
+      out("msg").innerHTML = st.msg;
+      $<HTMLButtonElement>(root, `[data-act="back"]`).disabled = s === 0;
+      $<HTMLButtonElement>(root, `[data-act="next"]`).disabled = s === STEPS.length - 1;
+    };
+
+    $(root, `[data-act="back"]`).addEventListener("click", () => { s = Math.max(0, s - 1); render(); });
+    $(root, `[data-act="next"]`).addEventListener("click", () => { s = Math.min(STEPS.length - 1, s + 1); render(); });
+    render();
+  });
+</script>
