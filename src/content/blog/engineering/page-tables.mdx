@@ -3,46 +3,81 @@ title: "Page tables: how x86-64 turns a virtual address into a physical one"
 pubDate: 2026-12-16
 publish: true
 description: |
-  Every load and store uses a virtual address that the CPU has to translate into a physical one. On x86-64 that translation is a walk down a four-level tree, and the TLB makes sure it almost never happens.
+  The addresses a program uses don't point straight into RAM. The CPU translates every one of them, using a lookup structure the kernel builds: the page table.
 tags: [deep-tech, hardware, memory, linux]
 ---
 
 import PageWalkSteps from "../../../components/engineering/PageWalkSteps.astro";
 
-Two processes can both load from address `0x7f3a1c2d5e78` and get different bytes. The address a program uses is a **virtual address**. Before the CPU touches memory, a piece of hardware called the **MMU** (memory management unit) translates it into a **physical address**, a real location in RAM [^1]. Every load, store and instruction fetch goes through it, so it has to be cheap almost all the time.
+When a program reads a variable, the CPU is given the variable's **address**: a number that says where in memory it lives, like `0x7f3a1c2d5e78`. Two programs running at the same time can both read from that exact address and get different values. Neither can see the other's data.
 
-The mapping itself is just data in memory, kept by the kernel: the **page table** [^1].
+That works because the address isn't real. This post is about how the CPU turns it into a real one on every memory access, without making everything slow.
+
+## Why addresses aren't real
+
+RAM is one long row of bytes, and every byte has a number: its **physical address**. If programs used physical addresses directly, each program would have to know which parts of RAM all the others are using. And one buggy program could overwrite another program's memory, or the kernel's.
+
+So each process gets its own private range of addresses instead, as if it had the machine to itself. These are **virtual addresses**. The kernel decides which piece of real RAM each one points to. Then a part of the CPU called the **MMU** (memory management unit) translates every virtual address into a physical one, before the memory is touched [^1].
+
+The kernel writes that mapping down in RAM, in a format the CPU knows how to read. That's the **page table** [^1].
+
+## Why pages
+
+The simplest mapping would be a list that says "virtual address X is at physical address Y", for every single byte. That list would be far bigger than the memory it describes.
+
+So memory is mapped in chunks of 4 KiB (4096 bytes), called **pages**. A virtual page maps to a chunk of RAM of the same size, called a **frame**, and every byte keeps its position inside the chunk. Now an address has two parts:
+
+1. **Which page** it's in: the **page number**.
+2. **Where inside that page**: the **offset**, from 0 to 4095.
+
+4096 is 2^12, so the offset is just the last 12 bits of the address. Each hex digit is 4 bits, so that's the last three hex digits:
+
+```
+virtual address   0x7f3a1c2d5e78
+page number       0x7f3a1c2d5      offset 0xe78
+```
+
+Say the page table maps page `0x7f3a1c2d5` to frame `0x5c1d2`. Then the physical address is the frame number with the same offset on the end: `0x5c1d2e78`. Translation only ever looks up the page number. The offset passes through unchanged.
+
+## How big would one table be
+
+On x86-64, an address is a 64-bit number. But with today's 4-level paging, the CPU only uses the low 48 bits of an address. The top 16 bits must be copies of bit 47, or the address is invalid [^5]. 48 bits can number 2^48 bytes, which is 256 TiB of virtual memory per process.
+
+Take away the 12 offset bits, and the page number is 36 bits long. That's 2^36, about 69 billion possible pages. A plain array with one 8-byte entry per page would take 512 GiB for every process. And nearly all of it would say "nothing here", because a process only uses a few small parts of that range (e.g., its code, its heap and its stack), with huge empty gaps between them.
 
 ## Why a tree
 
-Memory is mapped in **pages** of 4 KiB. A virtual address is then a **page number** plus an **offset** inside the page, and the page table maps page numbers to physical **frames**.
+Think of a postal address: country, city, street, house. The post office doesn't keep one list of every possible house on Earth. It keeps a list of countries, each country has a list of its cities, and so on. A city where nobody lives doesn't need a list of streets.
 
-x86-64 uses 48 bits of the address with 4-level paging [^5]. That's 2^36 pages. A flat array with one 8-byte entry per page would be 512 GiB per process, and almost all of it empty, because a process uses a tiny part of its address space.
-
-So the table is a tree. Each node is a table of 512 entries, and an entry is 8 bytes, so a table fills exactly one 4 KiB page [^2]. A range of addresses nobody uses is a single empty entry high up, and everything below it doesn't exist. Linux calls the four levels **PGD**, **PUD**, **PMD** and **PTE**, from the top [^1].
-
-## Splitting the address
-
-512 entries take 9 bits to index, and the offset in a 4 KiB page takes 12. So the 48 bits split as [^2]:
+The page table does the same thing with the 36-bit page number. It cuts it into four 9-bit pieces, and each piece picks an entry at one level of a tree [^2]:
 
 ```
 47      39 38      30 29      21 20      12 11          0
-[ PGD idx ][ PUD idx ][ PMD idx ][ PTE idx ][   offset   ]
+[ level 4 ][ level 3 ][ level 2 ][ level 1 ][   offset   ]
 ```
 
-The upper 16 bits aren't used for translation. They must all be copies of bit 47, or the address is invalid. That leaves a huge hole in the middle of the 64-bit range: user space lives at the bottom (about 128 TB) and the kernel at the very top [^5].
+9 bits can pick one of 512 entries, so every table in the tree has 512 entries. Each entry is 8 bytes, so a table is exactly 4 KiB, i.e. one page [^2]. Each level narrows the range down. Linux has a name for each level [^1]:
+
+| Level | Linux name | One entry covers |
+| --- | --- | --- |
+| 4 (top) | PGD | 512 GiB |
+| 3 | PUD | 1 GiB |
+| 2 | PMD | 2 MiB |
+| 1 (bottom) | PTE | 4 KiB, one page |
+
+If a whole 512 GiB region is unused, it's a single empty entry in the top table, and none of the tables below it exist. A small program needs a handful of 4 KiB tables, not 512 GiB.
 
 ## The walk
 
-A register called **CR3** holds the physical address of the current process's PGD [^4]. Every process has its own PGD [^1], which is how the same virtual address means different things in different processes.
+The CPU has a **register** (a small storage slot inside the CPU itself) called **CR3**. It holds the physical address of the current process's top table [^4]. Each process has its own top table [^1]. When the kernel switches to another process, it points CR3 at that process's table, and the same virtual address now leads somewhere else in RAM.
 
-On a lookup, the hardware walks the tree itself [^1]:
+To translate an address, the hardware walks down the tree on its own, without asking the kernel [^1]:
 
-1. Take the PGD index, and read the 8-byte entry at `CR3 + index × 8`.
-2. If the entry is present, it holds the physical address of a PUD table. Repeat with the PUD index, then the PMD index.
-3. The PTE gives the physical frame. Add the 12-bit offset. That's the physical address.
+1. Use the level 4 piece of the address to pick an entry in the table CR3 points to. That entry holds the physical address of a level 3 table.
+2. Do the same with the level 3 piece, then the level 2 piece.
+3. The level 1 entry holds the frame number. Put the offset on the end, and that's the physical address.
 
-An entry is a physical address plus flag bits in the spare low and high bits: **present**, **writable**, **user** (reachable from user space), **no-execute**, and two the CPU sets on its own: **accessed** when the page is used and **dirty** when it's written [^3].
+Each entry also carries a few yes/no flags: is it **present** at all, may the page be written, may user programs touch it (or only the kernel), and may code run from it. The CPU sets two more on its own: **accessed** when the page is used, and **dirty** when it's written [^3].
 
 Step through one address, then a few that take a different path:
 
@@ -50,43 +85,30 @@ Step through one address, then a few that take a different path:
 
 ## The TLB
 
-A walk is four dependent memory reads before the read the program actually asked for. Doing that on every access would be ruinous. So the MMU caches finished translations in a small hardware cache, the **TLB** (translation lookaside buffer), and some CPUs also cache the upper levels of the walk in **page walk caches** [^1]. Only a TLB miss walks the tables.
-
-The catch is that the TLB is a copy. When the kernel unmaps a page or changes its permissions, it has to throw out the stale entry too. It can invalidate single pages, or flush the whole TLB and let everything be refilled, and the choice depends partly on how many pages changed [^6].
+That walk is four memory reads before the one the program actually asked for. Done on every access, it would turn one memory read into five. So the CPU remembers recent answers ("page X is in frame Y") in a small cache called the **TLB** (translation lookaside buffer). Some CPUs also cache the upper levels of the tree [^1]. The tables are only walked when the TLB doesn't have the answer.
 
 ## Page faults
 
-The walk can fail: an entry isn't present, or the access isn't allowed (e.g., a write to a read-only page). The MMU then raises a **page fault**, and the CPU runs the kernel's handler [^1]. Most faults are normal [^1]:
+Sometimes the walk finds an entry that isn't present, or the access isn't allowed (e.g., a write to a read-only page). The CPU can't finish the access, so it pauses the program and runs a kernel function instead. That's a **page fault** [^1]. Most of them are expected [^1]:
 
-1. **Lazy allocation.** Memory a process asked for gets a frame only when it's first touched.
-2. **Copy-on-write.** After `fork()`, parent and child share pages read-only, and a write fault gives the writer its own copy.
-3. **Swap.** The page was moved out to disk and has to be read back.
+1. **Lazy allocation.** When a program asks for memory, it gets no RAM yet. A frame is handed out the first time each page is touched.
+2. **Copy-on-write.** Two processes share the same pages until one of them writes, and then the writer gets its own copy.
+3. **Swap.** The page was moved out to disk to free RAM, and has to be read back in.
 
-On x86 the handler ends up in `handle_mm_fault()`, which allocates any missing tables on the way down and then fills in the PTE [^1]. If the address isn't valid for the process at all, the kernel sends it `SIGSEGV` [^1].
+The kernel fills in the entry and the program continues. If the address isn't valid for the process at all, the kernel sends it `SIGSEGV`, the familiar "segmentation fault" [^1].
 
 ## Huge pages
 
-A PMD entry can map a whole 2 MiB page directly, and a PUD entry a 1 GiB page [^1]. A flag bit in the entry, the **page-size bit**, marks it [^3]. The walk stops right there, and the remaining address bits all become offset [^1].
+A level 2 entry can skip the bottom level and point straight at a 2 MiB chunk of RAM, and a level 3 entry at a 1 GiB chunk [^1]. A flag bit in the entry marks it [^3]. The walk stops early, and the leftover address bits all become offset [^1].
 
-The win is mostly in the TLB [^1]. One entry for a 2 MiB page covers what 512 entries for 4 KiB pages would.
-
-## Switching processes
-
-A context switch to another process writes its PGD's address into CR3 [^4]. The TLB's entries describe the old process's address space, so on CPUs without **PCID** (process-context identifiers) each CR3 write flushes the entire TLB, and the new process starts with misses [^7]. With PCID, CR3 also carries an address space ID [^4], and the kernel can switch page tables without flushing everything [^7]. A CR3 write by itself costs on the order of a hundred cycles [^7].
-
-## Five levels
-
-Four levels limit x86-64 to 256 TiB of virtual and 64 TiB of physical address space, and vendors already sell servers with 64 TiB of memory. **5-level paging** adds one more level on top, Linux's **P4D**, and raises the limits to 128 PiB virtual and 4 PiB physical [^8] [^1]. Even then, Linux doesn't hand out user addresses above 47 bits unless a program asks for one with an `mmap()` hint [^8].
+The bigger win is in the TLB [^1]. One TLB entry for a 2 MiB page covers what 512 entries for 4 KiB pages would.
 
 ## Final Thoughts
 
-The page table is a plain data structure in RAM that the kernel writes and the CPU reads on its own. Most accesses never touch it thanks to the TLB. When a program's memory is spread over more pages than the TLB can hold, the walks come back, and that's the case huge pages are for.
+The page table is a plain data structure in RAM: the kernel writes it, and the CPU reads it on its own. Thanks to the TLB, most accesses never touch it. When a program's memory is spread over more pages than the TLB can hold, the walks come back, and that's what huge pages are for.
 
 [^1]: [Page Tables](https://docs.kernel.org/mm/page_tables.html), Linux kernel documentation.
 [^2]: [arch/x86/include/asm/pgtable_64_types.h](https://github.com/torvalds/linux/blob/master/arch/x86/include/asm/pgtable_64_types.h), Linux kernel source.
 [^3]: [arch/x86/include/asm/pgtable_types.h](https://github.com/torvalds/linux/blob/master/arch/x86/include/asm/pgtable_types.h), Linux kernel source.
 [^4]: [arch/x86/mm/tlb.c](https://github.com/torvalds/linux/blob/master/arch/x86/mm/tlb.c), Linux kernel source.
 [^5]: [Memory Management (x86_64)](https://docs.kernel.org/arch/x86/x86_64/mm.html), Linux kernel documentation.
-[^6]: [The TLB](https://docs.kernel.org/arch/x86/tlb.html), Linux kernel documentation.
-[^7]: [Page Table Isolation (PTI)](https://docs.kernel.org/arch/x86/pti.html), Linux kernel documentation.
-[^8]: [5-level paging](https://docs.kernel.org/arch/x86/x86_64/5level-paging.html), Linux kernel documentation.
