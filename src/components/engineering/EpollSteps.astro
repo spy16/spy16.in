@@ -1,0 +1,127 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="epoll-steps">
+  <span class="w-label">read end of a pipe (rfd) on epoll, two ways</span>
+  <div class="ep-act" data-out="act"></div>
+  <div class="ep-lanes" data-out="lanes"></div>
+  <div class="ps-nav">
+    <button class="w-btn ghost" data-act="back">Back</button>
+    <span class="ps-cyc" data-out="pos"></span>
+    <button class="w-btn" data-act="next">Next step</button>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .ep-act { font: 0.74rem/1.4 var(--font-mono); color: var(--color-fg); border: 1px dashed var(--rule); border-radius: 0.4rem; padding: 0.35rem 0.5rem; }
+  .w .ep-act .k { color: var(--color-dim); }
+  .w .ep-lanes { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; font: 0.7rem/1.4 var(--font-mono); }
+  .w .ep-lane { border: 1px solid var(--rule); border-radius: 0.4rem; padding: 0.4rem; display: grid; gap: 0.35rem; min-width: 0; align-content: start; }
+  .w .ep-lane > b { color: var(--color-fg); }
+  .w .ep-lane .k { color: var(--color-dim); font-size: 0.62rem; }
+  .w .ep-lane.stuck { border-color: var(--grad); background: var(--grad-soft); }
+  .w .ep-buf { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px; }
+  .w .ep-buf span { height: 0.9rem; border-radius: 2px; background: var(--rule); }
+  .w .ep-buf span.full { background: var(--fwd); }
+  .w .ep-rl { padding: 0.15rem 0.3rem; border-radius: 0.25rem; border: 1px solid var(--rule); color: var(--color-dim); }
+  .w .ep-rl.on { border-color: var(--ok); color: var(--ok); font-weight: 700; }
+  .w .ep-th { overflow-wrap: anywhere; color: var(--color-dim); }
+  .w .ep-th.ret { color: var(--ok); font-weight: 700; }
+  .w .ep-th.blk { color: var(--grad); font-weight: 700; }
+  .w .ps-nav { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+  .w .ps-cyc { font: 0.8rem var(--font-mono); color: var(--color-dim); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  type Op = { op: "add" | "write" | "wait" | "read"; kb?: number; label: string };
+  type Lane = { buf: number; ready: boolean; blocked: boolean; th: string; cls: "" | "ret" | "blk" };
+
+  const OPS: Op[] = [
+    { op: "add", label: "epoll_ctl(ADD, rfd, EPOLLIN)" },
+    { op: "write", kb: 2, label: "writer: write 2 kB" },
+    { op: "wait", label: "reader: epoll_wait()" },
+    { op: "read", kb: 1, label: "reader: read 1 kB" },
+    { op: "wait", label: "reader: epoll_wait()" },
+    { op: "read", kb: 1, label: "reader: read 1 kB" },
+    { op: "wait", label: "reader: epoll_wait()" },
+    { op: "write", kb: 1, label: "writer: write 1 kB" },
+  ];
+
+  // epoll_wait takes rfd off the ready list and re-checks the pipe. Level-triggered puts it back; edge-triggered doesn't.
+  const collect = (s: Lane, et: boolean) => {
+    if (s.ready) {
+      s.ready = false;
+      if (s.buf > 0) {
+        if (!et) s.ready = true;
+        s.blocked = false;
+        s.th = `epoll_wait → rfd (${s.buf} kB readable)`;
+        s.cls = "ret";
+        return;
+      }
+    }
+    s.blocked = true;
+    s.th = s.buf > 0 ? `blocked in epoll_wait, ${s.buf} kB unread` : "blocked in epoll_wait";
+    s.cls = "blk";
+  };
+
+  const run = (upto: number, et: boolean): Lane => {
+    const s: Lane = { buf: 0, ready: false, blocked: false, th: "running", cls: "" };
+    for (let i = 0; i <= upto; i++) {
+      const o = OPS[i];
+      if (o.op === "write") {
+        s.buf += o.kb!;
+        // The pipe wakes its wait queue, and epoll's callback queues rfd if it isn't queued already.
+        s.ready = true;
+        if (s.blocked) collect(s, et);
+        else { s.th = "running"; s.cls = ""; }
+      } else if (o.op === "wait") {
+        if (!s.blocked) collect(s, et);
+      } else if (o.op === "read") {
+        if (!s.blocked) { s.buf = Math.max(0, s.buf - o.kb!); s.th = "running"; s.cls = ""; }
+      }
+    }
+    return s;
+  };
+
+  const MSGS = [
+    "The read end of a pipe, <b>rfd</b>, goes on the interest list of two epoll instances: one <b>level-triggered</b> (the default), one with <b>EPOLLET</b> (edge-triggered). epoll also hooks a callback onto the pipe's wait queue.",
+    "A writer puts 2 kB into the pipe. The pipe wakes everything on its wait queue, so epoll's callback runs and appends rfd to the <b>ready list</b>. Nobody has called epoll_wait yet, and nothing scanned the interest list.",
+    "epoll_wait takes rfd off the ready list, re-checks the pipe (2 kB readable) and returns it. Now the one difference: <b>level-triggered puts rfd back on the ready list</b>, so the next call checks again. Edge-triggered doesn't.",
+    "The reader reads only 1 kB. 1 kB is still in the pipe. No new data arrived, so nothing calls the callback.",
+    "epoll_wait again. Level-triggered finds rfd on the ready list, re-checks, sees 1 kB and returns it. Edge-triggered finds an empty ready list and <b>blocks, with 1 kB still unread</b>. This is the stall the epoll(7) man page warns about.",
+    "Level-triggered reads the last 1 kB. The pipe is empty. The edge-triggered reader is still asleep and can't read anything.",
+    "Level-triggered calls epoll_wait. rfd is on the ready list, but the re-check finds nothing readable, so rfd is dropped from the list and the call blocks. That's the right outcome: there's nothing to read.",
+    "The writer sends 1 kB more. The callback queues rfd again and wakes both readers. Edge-triggered finally sees 2 kB, delayed until someone sent more. The fix: with EPOLLET, <b>keep reading until read returns EAGAIN</b> before waiting again.",
+  ];
+
+  mountAll("epoll-steps", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    let i = 0;
+
+    const lane = (name: string, s: Lane) => {
+      const buf = [0, 1, 2].map((k) => `<span class="${k < s.buf ? "full" : ""}"></span>`).join("");
+      const stuck = s.blocked && s.buf > 0;
+      return `<div class="ep-lane${stuck ? " stuck" : ""}"><b>${name}</b>
+        <span class="k">pipe buffer: ${s.buf} kB</span><div class="ep-buf">${buf}</div>
+        <span class="k">ready list</span><span class="ep-rl${s.ready ? " on" : ""}">${s.ready ? "rfd" : "empty"}</span>
+        <span class="k">reader</span><span class="ep-th ${s.cls}">${s.th}</span></div>`;
+    };
+
+    const render = () => {
+      out("act").innerHTML = `<span class="k">${i + 1}.</span> ${OPS[i].label}`;
+      out("lanes").innerHTML = lane("level-triggered", run(i, false)) + lane("edge-triggered", run(i, true));
+      out("pos").textContent = `step ${i + 1} / ${OPS.length}`;
+      out("msg").innerHTML = MSGS[i];
+      $<HTMLButtonElement>(root, `[data-act="back"]`).disabled = i === 0;
+      $<HTMLButtonElement>(root, `[data-act="next"]`).disabled = i === OPS.length - 1;
+    };
+
+    $(root, `[data-act="back"]`).addEventListener("click", () => { i = Math.max(0, i - 1); render(); });
+    $(root, `[data-act="next"]`).addEventListener("click", () => { i = Math.min(OPS.length - 1, i + 1); render(); });
+    render();
+  });
+</script>

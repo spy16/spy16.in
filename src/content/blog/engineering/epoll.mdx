@@ -1,0 +1,82 @@
+---
+title: "epoll: how Linux tells a server which sockets are ready"
+pubDate: 2026-12-19
+publish: true
+description: |
+  A server with thousands of open connections needs to know which ones it can read without blocking. epoll keeps that list inside the kernel and has each socket report itself when something changes.
+tags: [deep-tech, linux, os, networking]
+---
+
+import EpollSteps from "../../../components/engineering/EpollSteps.astro";
+
+A server holds thousands of open connections, and at any moment only a few of them have data waiting. One thread wants to serve all of them, so it needs to ask the kernel: which of these can I read right now without blocking?
+
+`poll(2)` answers that by being handed the whole list every time. epoll keeps the list inside the kernel and only does work for the connections that actually changed [^1].
+
+## The poll way
+
+You pass `poll()` an array with one entry per file descriptor. On every call, the kernel copies that array in from user space and loops over every entry, asking each file whether it's ready [^4]. If none are, the thread sleeps and the loop runs again after a wakeup.
+
+So the cost of one call grows with the number of descriptors you watch, not the number that are ready. With 10,000 mostly idle connections, almost all of that work finds nothing.
+
+## Two lists in the kernel
+
+An **epoll instance** is a kernel object you create with `epoll_create1()`. It holds two lists [^1]:
+
+1. The **interest list**: every file descriptor you registered with `epoll_ctl()`. In the kernel it's a red-black tree, so finding an entry stays fast even with many thousands of them [^3].
+2. The **ready list**: the descriptors that have had I/O activity, i.e. a linked list of references into the interest list [^1] [^3].
+
+`epoll_wait()` doesn't look at the interest list at all. It takes entries from the ready list, and blocks if that list is empty [^1].
+
+## How a socket gets on the ready list
+
+Every file in Linux that can be polled has a **wait queue**, a list of things to notify when its state changes. When you add a descriptor to an epoll instance, epoll puts an entry on that file's wait queue, with a function attached: `ep_poll_callback()` [^3].
+
+When data arrives on the socket, the socket wakes its wait queue as it always does. That calls `ep_poll_callback()`, which [^3]:
+
+1. Appends the descriptor's entry to the ready list, unless it's already there.
+2. Wakes any thread sleeping in `epoll_wait()` on this instance.
+
+That's the whole trick. The work happens once per event, at the moment of the event, and idle connections cost nothing.
+
+## What epoll_wait does
+
+When `epoll_wait()` runs, for each entry on the ready list it [^3]:
+
+1. Takes the entry off the list.
+2. Asks the file again what's ready *now*. If nothing is anymore, the entry is simply dropped.
+3. Otherwise copies the event out to your array.
+4. If the descriptor is **level-triggered** (the default), puts the entry back at the end of the ready list, so the next call checks it again. If it's **edge-triggered** (`EPOLLET`), it doesn't.
+
+That one step 4 is the whole difference between the two modes. Level-triggered keeps reporting a descriptor for as long as it's readable. Edge-triggered reports it once per new event, and then only when the callback fires again [^1] [^3].
+
+The epoll(7) man page uses a pipe to show why that matters [^1]. Step through it in both modes:
+
+<EpollSteps />
+
+## Edge-triggered done right
+
+The rule for `EPOLLET` is to use nonblocking descriptors and only wait again after `read()` or `write()` returns `EAGAIN` [^1]. That means: drain everything, then wait.
+
+Draining has its own trap. If one connection has a huge amount of data, reading until `EAGAIN` can keep the thread busy while every other ready connection waits. The man page suggests keeping your own list of ready descriptors and taking turns between them [^1].
+
+Even edge-triggered can report a descriptor more than once, one event per chunk of data that arrives. If you want exactly one, there's `EPOLLONESHOT`: after one event, the descriptor is disabled until you re-arm it with `EPOLL_CTL_MOD` [^1]. In the kernel that just clears the entry's event mask, so the callback ignores it [^3].
+
+## Many threads, one socket
+
+Say many threads are waiting on one listening socket. If one new connection wakes all of them, all but one find nothing to do. That's the **thundering herd** problem, and by default every epoll instance watching the socket gets the event [^2].
+
+epoll has two answers. If several threads wait on the *same* epoll instance and an edge-triggered descriptor becomes ready, only one of them wakes [^1]. If each thread has its *own* epoll instance watching the same socket, `EPOLLEXCLUSIVE` (since Linux 4.5) makes the kernel wake one or more of them instead of all [^2].
+
+## What it costs
+
+Each registered descriptor costs roughly 160 bytes of kernel memory on a 64-bit kernel. The total per user is capped by `/proc/sys/fs/epoll/max_user_watches`, which by default allows about 4% of low memory [^1].
+
+## Final Thoughts
+
+Level-triggered epoll has the same semantics as `poll()`, just faster [^1], so it's the safe default. Edge-triggered saves the re-check on every call, in exchange for a promise to drain every descriptor. And epoll only works for things that have a readiness to report: adding a regular file or a directory fails with `EPERM` [^2]. Disk I/O needs something else, like [io_uring](/posts/engineering/io-uring/).
+
+[^1]: [epoll(7)](https://man7.org/linux/man-pages/man7/epoll.7.html), Linux manual page.
+[^2]: [epoll_ctl(2)](https://man7.org/linux/man-pages/man2/epoll_ctl.2.html), Linux manual page.
+[^3]: [fs/eventpoll.c](https://github.com/torvalds/linux/blob/master/fs/eventpoll.c), Linux kernel source.
+[^4]: [fs/select.c](https://github.com/torvalds/linux/blob/master/fs/select.c), Linux kernel source.
