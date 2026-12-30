@@ -1,0 +1,75 @@
+---
+title: "AWS Transit Gateway: how one router connects many VPCs"
+pubDate: 2026-12-30
+publish: true
+description: |
+  On AWS, every team or app tends to get its own private network. Transit Gateway connects them through one router, and two settings per connection decide who can reach whom.
+tags: [deep-tech, cloud, aws, networking]
+---
+
+import TgwSteps from "../../../components/engineering/TgwSteps.astro";
+
+On AWS, each team or application usually gets its own private network. Sooner or later those networks need to talk: a service in one calls a service in another, and all of them need to reach the company office. Connecting two is easy. Connecting twenty without the wiring turning into a mess is the hard part.
+
+## What a VPC is
+
+That private network is a **VPC** (virtual private cloud): a network you define inside AWS, which behaves much like a network in your own data center [^1]. You give it a range of private IP addresses, written in **CIDR** notation [^2]. `10.1.0.0/16` means "every address whose first 16 bits are `10.1`": 10.1.0.0 to 10.1.255.255, which is 65,536 addresses.
+
+Machines in one VPC reach each other directly. For anything outside, the VPC needs a **route**. A **route table** is a list that answers "where do I send a packet for this address?" Each row is a destination range and a target. When more than one row matches, the most specific one wins, i.e. the one with the longest prefix: a `/24` route beats a `/16` route [^3].
+
+## Connecting VPCs in pairs
+
+The simplest link is a **VPC peering connection**: a connection between two VPCs, so machines in either one can talk as if they were on the same network [^4].
+
+But peering isn't transitive [^5]. If A is peered with B, and B with C, A still can't reach C through B. Every pair that needs to talk needs its own link, and each VPC's route table needs a row for every peer. For n VPCs that all talk to each other, that's n × (n - 1) / 2 links: 45 for 10 VPCs, 1,225 for 50.
+
+## A router in the middle
+
+A **transit gateway** is a virtual router for traffic between VPCs and on-premises networks (e.g., your office), inside one AWS region [^6]. Instead of linking every pair, each network connects once, to the router in the middle.
+
+That connection is an **attachment**. For a VPC, you pick one **subnet** (a slice of the VPC's address range that lives in a single **Availability Zone**, i.e. one of several isolated locations within a region [^1] [^9]) in each zone you want to use. The transit gateway puts a **network interface** (a virtual network card with an IP address from that subnet) there [^6]. Only zones that have one can send traffic to the transit gateway [^6].
+
+Then the VPC's own route table needs a row that sends traffic for the other networks to the transit gateway [^6]. In AWS's examples that's a single row: `0.0.0.0/0 → transit gateway`, i.e. "everything that isn't local" [^6].
+
+From there, the transit gateway forwards each packet to another attachment, based on the packet's destination IP address [^6].
+
+## Association and propagation
+
+A router at home has one route table. A transit gateway can have several (up to 20 by default [^8]), and every attachment has two settings that tie it to them:
+
+1. **Association**: which table is used for packets that *arrive from* this attachment. Each attachment is associated with exactly one table [^7].
+2. **Propagation**: which tables get this attachment's address range as a route pointing back to it. An attachment can propagate into one or more tables [^6].
+
+**Association is the map you read when you send. Propagation is which maps list you as a destination.**
+
+Out of the box there's one default table. Every attachment is associated with it and propagates into it, so every network can reach every other one [^6]. That's the full mesh from before, with n attachments instead of n × (n - 1) / 2 links.
+
+But you often don't want a full mesh. AWS's own example has three VPCs that may reach the office over a VPN, but not each other [^6]. Step through it:
+
+<TgwSteps />
+
+The VPCs are isolated because their table simply has no route to each other [^6]. And the last step is the trap: a route only works in one direction. A reply is a new packet, routed by the table of the attachment it comes *from*.
+
+## Static routes and blackholes
+
+Propagated routes appear on their own. You can also add **static routes** by hand. If a static route and a propagated route have the same destination, the static one wins, and the propagated one is left out of the table [^6].
+
+A static route can also be a **blackhole**: a route whose target is "drop it" [^6]. Combined with the most-specific-wins rule, that lets you carve a hole in a bigger range. A blackhole for one `/24` inside an office's `/16` drops traffic to that one subnet, and everything else in the `/16` still gets through [^6].
+
+## Limits
+
+By default, one transit gateway takes up to 5,000 attachments, 20 route tables and 10,000 routes across all its tables. Each VPC attachment can carry up to 100 Gbps in each direction per Availability Zone. Most of these limits can be raised on request [^8].
+
+## Final Thoughts
+
+A transit gateway turns n × (n - 1) / 2 links into n attachments, and moves the hard part into its route tables. The rule to remember is that every packet, including every reply, is routed by the table its incoming attachment is associated with. This post left out the rest of the gateway: BGP routes learned over VPNs, peering between gateways in different regions, and appliance mode for stateful appliances such as firewalls.
+
+[^1]: [What is Amazon VPC?](https://docs.aws.amazon.com/vpc/latest/userguide/what-is-amazon-vpc.html), Amazon VPC User Guide.
+[^2]: [RFC 4632: Classless Inter-domain Routing (CIDR)](https://www.rfc-editor.org/rfc/rfc4632), IETF.
+[^3]: [How route priority works](https://docs.aws.amazon.com/vpc/latest/userguide/route-tables-priority.html), Amazon VPC User Guide.
+[^4]: [What is VPC peering?](https://docs.aws.amazon.com/vpc/latest/peering/what-is-vpc-peering.html), Amazon VPC Peering Guide.
+[^5]: [VPC peering basics](https://docs.aws.amazon.com/vpc/latest/peering/vpc-peering-basics.html), Amazon VPC Peering Guide.
+[^6]: [How AWS Transit Gateway works](https://docs.aws.amazon.com/vpc/latest/tgw/how-transit-gateways-work.html), AWS Transit Gateway Guide.
+[^7]: [What is AWS Transit Gateway?](https://docs.aws.amazon.com/vpc/latest/tgw/what-is-transit-gateway.html), AWS Transit Gateway Guide.
+[^8]: [Quotas for your transit gateways](https://docs.aws.amazon.com/vpc/latest/tgw/transit-gateway-quotas.html), AWS Transit Gateway Guide.
+[^9]: [Regions and Zones](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/using-regions-availability-zones.html), Amazon EC2 User Guide.

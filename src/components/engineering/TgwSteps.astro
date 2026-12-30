@@ -1,0 +1,125 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="tgw-steps">
+  <span class="w-label">one transit gateway · three VPCs and a VPN to the office</span>
+  <div class="tg-atts" data-out="atts"></div>
+  <div class="tg-pkt" data-out="pkt"></div>
+  <div class="tg-rts" data-out="rts"></div>
+  <div class="ps-nav">
+    <button class="w-btn ghost" data-act="back">Back</button>
+    <span class="ps-cyc" data-out="pos"></span>
+    <button class="w-btn" data-act="next">Next step</button>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .tg-atts { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; font: 0.68rem/1.35 var(--font-mono); }
+  .w .tg-atts > div { border: 1px solid var(--rule); border-radius: 0.3rem; padding: 0.25rem 0.3rem; display: grid; min-width: 0; color: var(--color-dim); }
+  .w .tg-atts span { overflow-wrap: anywhere; }
+  .w .tg-atts b { color: var(--color-fg); }
+  .w .tg-atts .src { border-color: var(--fwd); background: var(--fwd-soft); }
+  .w .tg-atts .dst { border-color: var(--ok); }
+  .w .tg-atts .dst b { color: var(--ok); }
+  .w .tg-pkt { font: 0.72rem/1.45 var(--font-mono); border: 1px dashed var(--rule); border-radius: 0.4rem; padding: 0.4rem 0.55rem; display: grid; gap: 2px; }
+  .w .tg-pkt .k { color: var(--color-dim); }
+  .w .tg-pkt .ok { color: var(--ok); font-weight: 700; }
+  .w .tg-pkt .drop { color: var(--grad); font-weight: 700; }
+  .w .tg-rts { display: grid; grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr)); gap: 6px; font: 0.68rem/1.4 var(--font-mono); }
+  .w .tg-rt { border: 1px solid var(--rule); border-radius: 0.4rem; padding: 0.35rem 0.45rem; display: grid; gap: 3px; align-content: start; color: var(--color-dim); }
+  .w .tg-rt > b { color: var(--color-fg); }
+  .w .tg-rt.use { border-color: var(--fwd); }
+  .w .tg-rt .r { display: grid; grid-template-columns: 1fr auto; gap: 0.3rem; padding: 0 0.2rem; border-radius: 0.2rem; }
+  .w .tg-rt .r.hit { background: var(--fwd-soft); color: var(--color-fg); font-weight: 700; }
+  .w .tg-rt .r.new { color: var(--ok); }
+  .w .tg-rt .none { font-style: italic; }
+  .w .ps-nav { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+  .w .ps-cyc { font: 0.8rem var(--font-mono); color: var(--color-dim); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  type Att = "A" | "B" | "C" | "VPN";
+  const ATTS: Record<Att, { name: string; cidr: string }> = {
+    A: { name: "VPC A", cidr: "10.1.0.0/16" },
+    B: { name: "VPC B", cidr: "10.2.0.0/16" },
+    C: { name: "VPC C", cidr: "10.3.0.0/16" },
+    VPN: { name: "VPN", cidr: "10.99.99.0/24" },
+  };
+  const ORDER: Att[] = ["A", "B", "C", "VPN"];
+
+  type Table = { name: string; assoc: Att[]; prop: Att[] };
+  const MESH: Table[] = [{ name: "default", assoc: ["A", "B", "C", "VPN"], prop: ["A", "B", "C", "VPN"] }];
+  const ISO: Table[] = [
+    { name: "rt-vpcs", assoc: ["A", "B", "C"], prop: ["VPN"] },
+    { name: "rt-vpn", assoc: ["VPN"], prop: ["A", "B", "C"] },
+  ];
+  const ISO_B: Table[] = [{ ...ISO[0], prop: ["VPN", "B"] }, ISO[1]];
+
+  const toInt = (ip: string) => ip.split(".").reduce((a, o) => a * 256 + +o, 0);
+  const inCidr = (ip: string, cidr: string) => {
+    const [net, bits] = cidr.split("/");
+    const size = 2 ** (32 - +bits);
+    return Math.floor(toInt(ip) / size) === Math.floor(toInt(net) / size);
+  };
+
+  // The packet is looked up in the one table its incoming attachment is associated with; the most specific route wins.
+  const route = (tables: Table[], from: Att, dst: string) => {
+    const table = tables.find((t) => t.assoc.includes(from))!;
+    const hits = table.prop.filter((a) => inCidr(dst, ATTS[a].cidr));
+    hits.sort((x, y) => +ATTS[y].cidr.split("/")[1] - +ATTS[x].cidr.split("/")[1]);
+    return { table, to: hits[0] as Att | undefined };
+  };
+
+  type Step = { tables: Table[]; pkt?: { from: Att; src: string; dst: string }; added?: Att; msg: string };
+  const STEPS: Step[] = [
+    { tables: MESH, msg: "Each VPC and the VPN to the office is connected to the transit gateway by one <b>attachment</b>. Out of the box there's one route table. Every attachment is <b>associated</b> with it (packets coming from it are routed with this table) and <b>propagates</b> into it (its address range is added as a route)." },
+    { tables: MESH, pkt: { from: "A", src: "10.1.0.5", dst: "10.2.0.7" }, msg: "A server in VPC A sends to 10.2.0.7. It arrives from attachment A, so the gateway uses the table A is associated with. 10.2.0.7 is inside 10.2.0.0/16, which VPC B propagated. Delivered. With one shared table, everything reaches everything." },
+    { tables: ISO, msg: "Now the goal is that the VPCs can reach the office, but not each other. Two tables. The VPCs are associated with <b>rt-vpcs</b>, and only the VPN propagates into it. The VPN is associated with <b>rt-vpn</b>, and all three VPCs propagate into that one." },
+    { tables: ISO, pkt: { from: "A", src: "10.1.0.5", dst: "10.99.99.20" }, msg: "VPC A sends to a machine in the office. It comes from attachment A, so the lookup happens in rt-vpcs. 10.99.99.20 matches the VPN's route. Delivered." },
+    { tables: ISO, pkt: { from: "VPN", src: "10.99.99.20", dst: "10.1.0.5" }, msg: "The office replies. That packet comes in from the VPN attachment, so this time the lookup happens in <b>rt-vpn</b>, which knows all three VPCs. 10.1.0.5 goes to VPC A. Both directions work." },
+    { tables: ISO, pkt: { from: "A", src: "10.1.0.5", dst: "10.2.0.7" }, msg: "VPC A tries VPC B. The lookup is in rt-vpcs, and nothing there matches 10.2.0.7. <b>No route, so the packet is dropped.</b> The VPCs are isolated, without any firewall rule. They just aren't on each other's map." },
+    { tables: ISO_B, added: "B", pkt: { from: "A", src: "10.1.0.5", dst: "10.2.0.7" }, msg: "Say VPC B is turned on as propagating into rt-vpcs too. Now A's packet to 10.2.0.7 finds a route and is delivered to B." },
+    { tables: ISO_B, pkt: { from: "B", src: "10.2.0.7", dst: "10.1.0.5" }, msg: "But B's reply comes in from attachment B, which is also associated with rt-vpcs. That table has no route for 10.1.0.5, because A never propagated into it. <b>The reply is dropped.</b> A route is one-way. For two networks to talk, each one's table needs a route to the other." },
+  ];
+
+  mountAll("tgw-steps", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    let i = 0;
+
+    const render = () => {
+      const st = STEPS[i];
+      const r = st.pkt ? route(st.tables, st.pkt.from, st.pkt.dst) : undefined;
+      out("atts").innerHTML = ORDER.map((a) => {
+        const cls = st.pkt?.from === a ? "src" : r?.to === a ? "dst" : "";
+        return `<div class="${cls}"><b>${ATTS[a].name}</b><span>${ATTS[a].cidr}</span></div>`;
+      }).join("");
+      if (!st.pkt) {
+        out("pkt").innerHTML = `<span class="k">no packet</span>`;
+      } else {
+        const p = st.pkt;
+        out("pkt").innerHTML = `<span><span class="k">packet</span> ${p.src} → ${p.dst}</span>
+          <span><span class="k">came in from</span> ${ATTS[p.from].name} · look up in ${r!.table.name}</span>
+          ${r!.to ? `<span class="ok">→ ${ATTS[r!.to].name}: delivered</span>` : `<span class="drop">no matching route: dropped</span>`}`;
+      }
+      out("rts").innerHTML = st.tables.map((t) => {
+        const use = r?.table === t;
+        const routes = t.prop.map((a) => `<span class="r${use && r!.to === a ? " hit" : ""}${st.added === a ? " new" : ""}"><span>${ATTS[a].cidr}</span><span>→ ${ATTS[a].name}</span></span>`).join("");
+        return `<div class="tg-rt${use ? " use" : ""}"><b>${t.name}</b>
+          <span>associated: ${t.assoc.map((a) => ATTS[a].name).join(", ")}</span>
+          <span>routes (propagated):</span>${routes || `<span class="none">none</span>`}</div>`;
+      }).join("");
+      out("pos").textContent = `step ${i + 1} / ${STEPS.length}`;
+      out("msg").innerHTML = st.msg;
+      $<HTMLButtonElement>(root, `[data-act="back"]`).disabled = i === 0;
+      $<HTMLButtonElement>(root, `[data-act="next"]`).disabled = i === STEPS.length - 1;
+    };
+
+    $(root, `[data-act="back"]`).addEventListener("click", () => { i = Math.max(0, i - 1); render(); });
+    $(root, `[data-act="next"]`).addEventListener("click", () => { i = Math.min(STEPS.length - 1, i + 1); render(); });
+    render();
+  });
+</script>
