@@ -1,0 +1,126 @@
+---
+import "../widget/widget.css";
+---
+
+<div class="w not-prose" data-widget="wal-steps">
+  <span class="w-label">two transfers, a crash, a replay · LSNs are made up for the example</span>
+  <div class="wl-grid">
+    <div class="wl-box" data-out="membox">
+      <b>memory <span class="wl-dim">(lost in a crash)</span></b>
+      <span class="wl-h">pages</span>
+      <div data-out="mem"></div>
+      <span class="wl-h">WAL not yet on disk</span>
+      <div data-out="walmem"></div>
+    </div>
+    <div class="wl-box">
+      <b>disk <span class="wl-dim">(survives)</span></b>
+      <span class="wl-h">data file pages</span>
+      <div data-out="disk"></div>
+      <span class="wl-h">WAL on disk</span>
+      <div data-out="waldisk"></div>
+    </div>
+  </div>
+  <div class="ps-nav">
+    <button class="w-btn ghost" data-act="back">Back</button>
+    <span class="ps-cyc" data-out="pos"></span>
+    <button class="w-btn" data-act="next">Next step</button>
+  </div>
+  <p class="w-explain" data-out="msg"></p>
+</div>
+
+<style is:global>
+  .w .wl-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: 6px; font: 0.7rem/1.45 var(--font-mono); }
+  .w .wl-box { border: 1px solid var(--rule); border-radius: 0.4rem; padding: 0.4rem 0.5rem; display: grid; gap: 3px; align-content: start; min-width: 0; }
+  .w .wl-box.gone { border-style: dashed; opacity: 0.6; }
+  .w .wl-dim, .w .wl-h, .w .wl-none { color: var(--color-dim); }
+  .w .wl-h { margin-top: 0.25rem; }
+  .w .wl-none { font-style: italic; }
+  .w .wl-row { display: grid; grid-template-columns: 3.2rem 1fr; gap: 0.3rem; padding: 0 0.25rem; border-radius: 0.2rem; overflow-wrap: anywhere; }
+  .w .wl-row.hot { background: var(--fwd-soft); font-weight: 700; }
+  .w .wl-row.torn { color: var(--grad); font-weight: 700; }
+  .w .wl-row .k { color: var(--color-dim); }
+  .w .ps-nav { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+  .w .ps-cyc { font: 0.8rem var(--font-mono); color: var(--color-dim); }
+</style>
+
+<script>
+  import { $, mountAll } from "../widget/widget";
+
+  type PageId = "p7" | "p9";
+  type Page = { who: string; bal: number; lsn: number } | "torn";
+  type Rec = { lsn: number; text: string };
+  type Step = {
+    mem: Partial<Record<PageId, Page>>;
+    disk: Record<PageId, Page>;
+    wal: number; // how many records of LOG exist so far
+    flushed: number; // WAL is on disk up to this LSN
+    crashed?: boolean;
+    hot?: { rec?: number; page?: PageId };
+    msg: string;
+  };
+
+  const LOG: Rec[] = [
+    { lsn: 100, text: "checkpoint" },
+    { lsn: 200, text: "full copy of page 7 (Alice 400)" },
+    { lsn: 300, text: "full copy of page 9 (Bob 300)" },
+    { lsn: 400, text: "commit transaction 1" },
+    { lsn: 500, text: "page 7: Alice = 350" },
+    { lsn: 600, text: "commit transaction 2" },
+  ];
+
+  const A = (bal: number, lsn: number): Page => ({ who: "Alice", bal, lsn });
+  const B = (bal: number, lsn: number): Page => ({ who: "Bob", bal, lsn });
+  const DISK0 = { p7: A(500, 90), p9: B(200, 80) };
+  const DISK_TORN = { p7: "torn" as Page, p9: B(200, 80) };
+
+  const STEPS: Step[] = [
+    { mem: {}, disk: DISK0, wal: 1, flushed: 100, hot: { rec: 100 }, msg: "A checkpoint just finished at LSN 100, so the data files are up to date. Alice's row lives in page 7 of the table's file, Bob's in page 9. Nothing is in memory yet." },
+    { mem: { p7: A(400, 200) }, disk: DISK0, wal: 2, flushed: 100, hot: { rec: 200, page: "p7" }, msg: "Transaction 1 moves 100 from Alice to Bob. Postgres reads page 7 into memory and changes it there. It appends a WAL record for the change, also in memory for now. Page 7's LSN (90) is older than the checkpoint (100), so this is its first change since then and the record carries a <b>full copy of the page</b>. The page's LSN becomes 200." },
+    { mem: { p7: A(400, 200), p9: B(300, 300) }, disk: DISK0, wal: 3, flushed: 100, hot: { rec: 300, page: "p9" }, msg: "Same for Bob's side: page 9 is read, changed in memory, and also gets a full copy in the log, because it's also its first change since the checkpoint." },
+    { mem: { p7: A(400, 200), p9: B(300, 300) }, disk: DISK0, wal: 4, flushed: 400, hot: { rec: 400 }, msg: "COMMIT. Postgres appends a commit record and forces the WAL to disk up to 400. <b>Only then</b> does the client hear COMMIT. The data pages on disk still say 500 and 200. That's fine: the log on disk has everything needed to redo them." },
+    { mem: { p7: A(350, 500), p9: B(300, 300) }, disk: DISK0, wal: 6, flushed: 600, hot: { rec: 500, page: "p7" }, msg: "Transaction 2 takes another 50 from Alice and commits. Page 7's LSN (200) is already past the checkpoint, so this record is small: just the new value, no page copy. The commit forces the WAL to disk up to 600." },
+    { mem: { p7: A(350, 500), p9: B(300, 300) }, disk: DISK0, wal: 6, flushed: 600, hot: { page: "p7" }, msg: "Postgres needs room in memory and starts writing page 7 back to its file. First the rule: the page's LSN is 500, and the WAL is on disk up to 600, so the log already covers every change in this page. Had it not, the WAL would be flushed first." },
+    { mem: {}, disk: DISK_TORN, wal: 6, flushed: 600, crashed: true, hot: { page: "p7" }, msg: "The power fails halfway through that write. Memory is gone, including Bob's new balance. On disk, page 9 still says 200. Page 7 is <b>torn</b>: it's 8 kB, written as 16 sectors of 512 bytes, and only some of the sectors got the new bytes. It's neither the old page nor the new one." },
+    { mem: {}, disk: DISK_TORN, wal: 6, flushed: 600, hot: { rec: 100 }, msg: "Restart. Postgres reads pg_control, a small file that points at the last checkpoint, and replays the WAL from there: LSN 100. Everything older is already in the data files." },
+    { mem: { p7: A(400, 200) }, disk: DISK_TORN, wal: 6, flushed: 600, hot: { rec: 200, page: "p7" }, msg: "Record 200 holds a full copy of page 7. Replay doesn't try to patch the torn page. It throws it away and uses the copy: Alice 400, LSN 200." },
+    { mem: { p7: A(400, 200), p9: B(300, 300) }, disk: DISK_TORN, wal: 6, flushed: 600, hot: { rec: 300, page: "p9" }, msg: "Record 300 holds a full copy of page 9: Bob 300. Record 400 is the commit of transaction 1." },
+    { mem: { p7: A(350, 500), p9: B(300, 300) }, disk: DISK_TORN, wal: 6, flushed: 600, hot: { rec: 500, page: "p7" }, msg: "Record 500 says Alice = 350. Page 7's LSN is 200, older than 500, so the page doesn't have this change yet: apply it. If the page's LSN had been 500 or newer, replay would skip the record." },
+    { mem: { p7: A(350, 500), p9: B(300, 300) }, disk: DISK_TORN, wal: 6, flushed: 600, hot: { rec: 600 }, msg: "End of the log. Alice 350, Bob 300: both committed transfers, nothing half-done. These pages are dirty in memory again and reach the data file later, under the same rule as before." },
+  ];
+
+  const pageRow = (id: PageId, p: Page | undefined, hot: boolean) => {
+    const name = id === "p7" ? "page 7" : "page 9";
+    if (!p) return "";
+    if (p === "torn") return `<div class="wl-row torn${hot ? " hot" : ""}"><span>${name}</span><span>torn: part old, part new</span></div>`;
+    return `<div class="wl-row${hot ? " hot" : ""}"><span>${name}</span><span>${p.who} ${p.bal} <span class="k">· LSN ${p.lsn}</span></span></div>`;
+  };
+  const recRow = (r: Rec, hot: boolean) => `<div class="wl-row${hot ? " hot" : ""}"><span>${r.lsn}</span><span>${r.text}</span></div>`;
+  const none = (s: string) => `<div class="wl-none">${s}</div>`;
+
+  mountAll("wal-steps", (root) => {
+    const out = (k: string) => $(root, `[data-out="${k}"]`);
+    let i = 0;
+
+    const render = () => {
+      const st = STEPS[i];
+      const ids: PageId[] = ["p7", "p9"];
+      const recs = LOG.slice(0, st.wal);
+      const onDisk = recs.filter((r) => r.lsn <= st.flushed);
+      const inMem = recs.filter((r) => r.lsn > st.flushed);
+      const mem = ids.map((id) => pageRow(id, st.mem[id], st.hot?.page === id && !st.crashed)).join("");
+      out("membox").classList.toggle("gone", !!st.crashed);
+      out("mem").innerHTML = mem || none(st.crashed ? "lost" : "empty");
+      out("walmem").innerHTML = inMem.map((r) => recRow(r, st.hot?.rec === r.lsn)).join("") || none(st.crashed ? "lost" : "none");
+      out("disk").innerHTML = ids.map((id) => pageRow(id, st.disk[id], st.hot?.page === id && (st.crashed || !st.mem[id]))).join("");
+      out("waldisk").innerHTML = onDisk.map((r) => recRow(r, st.hot?.rec === r.lsn)).join("");
+      out("pos").textContent = `step ${i + 1} / ${STEPS.length}`;
+      out("msg").innerHTML = st.msg;
+      $<HTMLButtonElement>(root, `[data-act="back"]`).disabled = i === 0;
+      $<HTMLButtonElement>(root, `[data-act="next"]`).disabled = i === STEPS.length - 1;
+    };
+
+    $(root, `[data-act="back"]`).addEventListener("click", () => { i = Math.max(0, i - 1); render(); });
+    $(root, `[data-act="next"]`).addEventListener("click", () => { i = Math.min(STEPS.length - 1, i + 1); render(); });
+    render();
+  });
+</script>

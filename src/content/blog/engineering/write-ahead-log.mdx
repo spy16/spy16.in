@@ -1,0 +1,79 @@
+---
+title: "Write-ahead logging: how Postgres survives a crash mid-write"
+pubDate: 2027-01-02
+publish: true
+description: |
+  When Postgres says COMMIT, the change has to survive a power cut one second later. It gets there by writing to a log first and to the data files later.
+tags: [deep-tech, databases, postgres]
+---
+
+import WalSteps from "../../../components/engineering/WalSteps.astro";
+
+You run `UPDATE accounts SET balance = balance - 100 WHERE name = 'alice'`, then `COMMIT`, and Postgres answers `COMMIT`. One second later the power goes out. When the machine comes back, that update must still be there. And if the crash had come halfway through the update, no half of it may be there. How does a database promise that, when the power can fail at any moment?
+
+## Where a row actually lives
+
+A table is stored as files on disk, and each file is split into **pages** of a fixed size, usually 8 kB each [^1]. A row sits inside one of those pages.
+
+To change a row, Postgres doesn't edit the file directly. It reads the whole page into memory, into its own cache of pages called **shared buffers** (128 MB of memory by default) [^2], and changes it there. A page that was changed in memory but not yet written back to its file is called **dirty**.
+
+Memory is lost in a crash, and disk survives. But even handing data to the operating system isn't enough: a write can sit in the operating system's own cache for a while. The `fsync` call is how a program forces a file's data all the way to the storage device, and it blocks until the device says it's done [^3]. That wait is slow compared to anything that happens in memory.
+
+## The simplest version: write the pages at commit
+
+The obvious approach: before answering `COMMIT`, write every dirty page the transaction touched to its file, and `fsync` each one. Two things go wrong.
+
+It's slow. A transaction that changes five rows in five tables forces five pages in five different places on disk. A server doing many small transactions pays that cost for every one of them.
+
+It isn't even safe. A transfer changes two pages, Alice's and Bob's. If the power fails after the first write and before the second, the disk holds half a transfer. Worse, a single page write isn't all-or-nothing either. A disk writes in **sectors**, commonly 512 bytes each, so one 8 kB page is 16 sectors, and the power can fail after some of them [^4]. That leaves a **torn page**: part old bytes, part new.
+
+What's missing is a record, on disk, of what the data files were supposed to become.
+
+## Write it down first
+
+So Postgres keeps one. Every change is also described in a short record (e.g., "in page 7, set Alice's balance to 400"), appended to the end of a single file: the **write-ahead log**, or WAL. At commit, only the log is forced to disk. The dirty pages stay in memory and get written to their files later, whenever it's convenient. After a crash, Postgres reads the log and redoes any change the data files are missing [^5].
+
+This is faster because the log is one file, written front to back. One `fsync` of it covers a whole transaction, however many tables it touched, and when many transactions commit at once, one `fsync` can commit them all [^5].
+
+It all rests on one rule: **a change must be in the log on disk before the page it changes is written to disk.** That's the "ahead" in the name.
+
+## LSN: how a page remembers
+
+Every record's position in the log is its **LSN** (log sequence number): a byte offset into the WAL that only grows [^6]. Each page stores, in its header, the LSN of the last record that changed it [^1].
+
+That one number enforces the rule. Before the part of Postgres that moves pages between memory and disk (the buffer manager) writes a dirty page, it checks that the WAL is on disk at least up to that page's LSN, and flushes it first if not [^7]. So nobody waits for the log until a page actually has to leave memory.
+
+It also helps during replay. If a page's LSN is at or past a record's LSN, the page already has that change, and replay skips it [^7].
+
+## Checkpoints: where replay starts
+
+The log can't grow forever, and replaying it from the very beginning after every crash would take ages. So every so often Postgres runs a **checkpoint**: it writes every dirty page to its file, then appends a checkpoint record to the WAL [^8]. Everything before that point is now in the data files, so recovery starts at the last checkpoint, and older log files can be reused [^8]. Where that last checkpoint is gets saved in a small file called `pg_control` [^6].
+
+By default a checkpoint starts every 5 minutes, or sooner if the log written since the last one is about to pass 1 GB [^8]. Less frequent checkpoints mean fewer page writes, but more log to replay after a crash [^8].
+
+## Torn pages and full-page writes
+
+Replay has one more problem. A record like "set Alice's balance to 350 in page 7" assumes page 7 on disk is a real page, old or new. Applied to a torn page, it gives garbage.
+
+So the first time a page is changed after a checkpoint, the WAL record carries a **full copy of the page** [^9]. Replay restores that copy instead of patching whatever is on disk [^7]. Replay always starts at a checkpoint, so one copy per page per checkpoint is enough [^9]. Each WAL record also has a CRC-32C checksum, so replay can tell when a record itself is damaged [^4]. The price is more log right after each checkpoint, when many pages are changed for the first time [^8].
+
+Step through two transfers, a crash in the middle of a page write, and the replay that fixes it:
+
+<WalSteps />
+
+## Final Thoughts
+
+All of this assumes that when `fsync` returns, the bytes are really on the device. A drive with a volatile write cache that reports a write as done before it is can still lose committed data in a power cut, and no log can fix that [^4].
+
+There's also a knob for the other direction: with `synchronous_commit = off`, Postgres answers `COMMIT` before the log reaches disk. A crash can then lose the last few commits, but the database stays consistent, as if those transactions had been rolled back [^10].
+
+[^1]: [Database Page Layout](https://www.postgresql.org/docs/current/storage-page-layout.html), PostgreSQL documentation.
+[^2]: [Resource Consumption: shared_buffers](https://www.postgresql.org/docs/current/runtime-config-resource.html), PostgreSQL documentation.
+[^3]: [fsync(2)](https://man7.org/linux/man-pages/man2/fsync.2.html), Linux manual page.
+[^4]: [Reliability](https://www.postgresql.org/docs/current/wal-reliability.html), PostgreSQL documentation.
+[^5]: [Write-Ahead Logging (WAL)](https://www.postgresql.org/docs/current/wal-intro.html), PostgreSQL documentation.
+[^6]: [WAL Internals](https://www.postgresql.org/docs/current/wal-internals.html), PostgreSQL documentation.
+[^7]: [src/backend/access/transam/README](https://github.com/postgres/postgres/blob/master/src/backend/access/transam/README), PostgreSQL source.
+[^8]: [WAL Configuration](https://www.postgresql.org/docs/current/wal-configuration.html), PostgreSQL documentation.
+[^9]: [Write Ahead Log: full_page_writes](https://www.postgresql.org/docs/current/runtime-config-wal.html), PostgreSQL documentation.
+[^10]: [Write Ahead Log: synchronous_commit](https://www.postgresql.org/docs/current/runtime-config-wal.html), PostgreSQL documentation.
